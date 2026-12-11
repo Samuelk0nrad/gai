@@ -127,17 +127,26 @@ func TestChatCompletionsStreamIgnoresSSEKeepAliveComments(t *testing.T) {
 
 type closeRecorder struct {
 	io.Reader
-	closed atomic.Bool
+	closes atomic.Int32
 }
 
-func (c *closeRecorder) Close() error { c.closed.Store(true); return nil }
+func (c *closeRecorder) Close() error {
+	if c.closes.Add(1) > 1 {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
 
-func TestSSECommentFilterLeavesOtherResponsesAndClosesBody(t *testing.T) {
+func TestSSECommentFilterLeavesOtherResponsesAndClosesBodyOnce(t *testing.T) {
 	jsonBody := &closeRecorder{Reader: strings.NewReader(": not a comment\n\n")}
+	prefixBody := &closeRecorder{Reader: strings.NewReader(": not a comment\n\n")}
 	sseBody := &closeRecorder{Reader: strings.NewReader(": keep-alive\n\ndata: {}\n\n")}
+	earlyBody := &closeRecorder{Reader: strings.NewReader(": keep-alive\n\ndata: {\"a\":1}\n\ndata: {\"b\":2}\n\n")}
 	responses := map[string]*http.Response{
-		"/json": {Header: http.Header{"Content-Type": {"application/json"}}, Body: jsonBody},
-		"/sse":  {Header: http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}}, Body: sseBody},
+		"/json":   {Header: http.Header{"Content-Type": {"application/json"}}, Body: jsonBody},
+		"/prefix": {Header: http.Header{"Content-Type": {"text/event-stream-extra"}}, Body: prefixBody},
+		"/sse":    {Header: http.Header{"Content-Type": {"Text/Event-Stream; charset=utf-8"}}, Body: sseBody},
+		"/early":  {Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: earlyBody},
 	}
 	filter := sseCommentFilter{next: handlerRoundTripper(func(r *http.Request) (*http.Response, error) {
 		return responses[r.URL.Path], nil
@@ -149,6 +158,14 @@ func TestSSECommentFilterLeavesOtherResponsesAndClosesBody(t *testing.T) {
 	}
 	if resp.Body != jsonBody {
 		t.Fatal("non-event-stream body was wrapped")
+	}
+
+	resp, err = filter.RoundTrip(httptest.NewRequest(http.MethodGet, "http://example.test/prefix", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Body != prefixBody {
+		t.Fatal("prefix-matching non-event-stream body was wrapped")
 	}
 
 	resp, err = filter.RoundTrip(httptest.NewRequest(http.MethodGet, "http://example.test/sse", nil))
@@ -165,7 +182,18 @@ func TestSSECommentFilterLeavesOtherResponsesAndClosesBody(t *testing.T) {
 	if err := resp.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if !sseBody.closed.Load() {
-		t.Fatal("original body not closed")
+	if got := sseBody.closes.Load(); got != 1 {
+		t.Fatalf("original body closed %d times, want 1", got)
+	}
+
+	resp, err = filter.RoundTrip(httptest.NewRequest(http.MethodGet, "http://example.test/early", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := earlyBody.closes.Load(); got != 1 {
+		t.Fatalf("early-closed body closed %d times, want 1", got)
 	}
 }

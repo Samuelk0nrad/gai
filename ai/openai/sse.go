@@ -4,8 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"mime"
 	"net/http"
-	"strings"
+	"sync"
 )
 
 // maxSSELine bounds one event-stream line, so large events still pass through.
@@ -30,21 +31,34 @@ func withSSECommentFilter(client *http.Client) *http.Client {
 	return &filtered
 }
 
+func isEventStream(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mediaType == "text/event-stream"
+}
+
 func (f sseCommentFilter) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := f.next.RoundTrip(req)
-	if err != nil || resp.Body == nil || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+	if err != nil || resp.Body == nil || !isEventStream(resp.Header.Get("Content-Type")) {
 		return resp, err
 	}
 	pr, pw := io.Pipe()
 	body := resp.Body
+	var closeOnce sync.Once
+	var closeErr error
+	closeBody := func() error {
+		closeOnce.Do(func() {
+			closeErr = body.Close()
+		})
+		return closeErr
+	}
 	go func() {
 		err := filterSSEComments(body, pw)
-		body.Close()
+		_ = closeBody()
 		pw.CloseWithError(err)
 	}()
 	resp.Body = filteredBody{Reader: pr, close: func() error {
-		pr.Close()
-		return body.Close()
+		_ = pr.Close()
+		return closeBody()
 	}}
 	resp.ContentLength = -1
 	resp.Header.Del("Content-Length")
