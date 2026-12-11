@@ -60,6 +60,9 @@ func New(apiKey string, debug gai.ObservationSink, options ...Option) *Provider 
 			option(p)
 		}
 	}
+	// Applied after the options so a caller's WithHTTPClient client is wrapped
+	// too; WithHTTPClient already holds a copy, so the caller's client is untouched.
+	p.httpClient = withSSECommentFilter(p.httpClient)
 	return p
 }
 
