@@ -149,12 +149,18 @@ func cloneJSONValue(value any) any {
 	case map[string]any:
 		return cloneJSONMap(value)
 	case []any:
+		if value == nil {
+			return []any(nil)
+		}
 		clone := make([]any, len(value))
 		for i, item := range value {
 			clone[i] = cloneJSONValue(item)
 		}
 		return clone
 	case []map[string]any:
+		if value == nil {
+			return []map[string]any(nil)
+		}
 		clone := make([]map[string]any, len(value))
 		for i, item := range value {
 			clone[i] = cloneJSONMap(item)

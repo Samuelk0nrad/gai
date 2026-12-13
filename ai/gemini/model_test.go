@@ -631,6 +631,31 @@ func TestGenerateContentConfigDoesNotMutateSharedResponseSchema(t *testing.T) {
 	}
 }
 
+func TestCloneJSONValuePreservesNilAndEmptySlices(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{name: "nil any slice", value: []any(nil), want: `{"const":null}`},
+		{name: "empty any slice", value: []any{}, want: `{"const":[]}`},
+		{name: "nil map slice", value: []map[string]any(nil), want: `{"const":null}`},
+		{name: "empty map slice", value: []map[string]any{}, want: `{"const":[]}`},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			encoded, err := json.Marshal(map[string]any{"const": cloneJSONValue(test.value)})
+			if err != nil {
+				t.Fatalf("marshal clone: %v", err)
+			}
+			if got := string(encoded); got != test.want {
+				t.Fatalf("clone encoded as %s, want %s", got, test.want)
+			}
+		})
+	}
+}
+
 func TestGenerateContentConfigDoesNotMutateSharedToolSchema(t *testing.T) {
 	sharedMaximum := map[string]any{"maximum": json.Number("10")}
 	sharedSchema := map[string]any{
