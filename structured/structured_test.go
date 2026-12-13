@@ -167,6 +167,26 @@ func TestDecodeRejectsDuplicateObjectKeysBeforeTypedDecode(t *testing.T) {
 	}
 }
 
+func TestDecodeRejectsCaseInsensitiveFieldConflictsBeforeTypedDecode(t *testing.T) {
+	schema, err := structured.Raw("answer", json.RawMessage(`{
+		"type":"object",
+		"properties":{"count":{"type":"integer","minimum":1}},
+		"required":["count"]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		Count int `json:"count"`
+	}
+
+	_, err = (structured.Spec[answer]{Schema: schema}).Decode(json.RawMessage(`{"count":1,"Count":-1}`))
+	var decode *structured.DecodeError
+	if !errors.As(err, &decode) || decode.Path != "/Count" || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("error = %T %#v, want conflicting-key DecodeError at /Count", err, err)
+	}
+}
+
 func TestDecodeBoundsNestingDepth(t *testing.T) {
 	schema, err := structured.Raw("any", json.RawMessage(`{}`))
 	if err != nil {

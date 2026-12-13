@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unicode"
 
 	invopop "github.com/invopop/jsonschema"
 	validator "github.com/santhosh-tekuri/jsonschema/v6"
@@ -89,9 +90,17 @@ func (s Schema) validateConfiguration() error {
 const maxDecodeNestingDepth = 1000
 
 func decodeDocument(raw json.RawMessage) (any, error) {
+	return decodeDocumentWithOptions(raw, false)
+}
+
+func decodeOutputDocument(raw json.RawMessage) (any, error) {
+	return decodeDocumentWithOptions(raw, true)
+}
+
+func decodeDocumentWithOptions(raw json.RawMessage, rejectCaseInsensitiveKeys bool) (any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	state := documentDecoder{decoder: decoder}
+	state := documentDecoder{decoder: decoder, rejectCaseInsensitiveKeys: rejectCaseInsensitiveKeys}
 	value, err := state.decodeValue(0)
 	if err != nil {
 		return nil, err
@@ -106,8 +115,9 @@ func decodeDocument(raw json.RawMessage) (any, error) {
 }
 
 type documentDecoder struct {
-	decoder *json.Decoder
-	path    []string
+	decoder                   *json.Decoder
+	path                      []string
+	rejectCaseInsensitiveKeys bool
 }
 
 func (d *documentDecoder) decodeValue(depth int) (any, error) {
@@ -125,6 +135,10 @@ func (d *documentDecoder) decodeValue(depth int) (any, error) {
 	switch delim {
 	case '{':
 		object := make(map[string]any)
+		var foldedKeys map[string]string
+		if d.rejectCaseInsensitiveKeys {
+			foldedKeys = make(map[string]string)
+		}
 		for d.decoder.More() {
 			keyToken, err := d.decoder.Token()
 			if err != nil {
@@ -139,6 +153,16 @@ func (d *documentDecoder) decodeValue(depth int) (any, error) {
 				duplicatePath := pointer(d.path)
 				d.path = d.path[:len(d.path)-1]
 				return nil, &duplicateKeyError{path: duplicatePath, key: key}
+			}
+			if foldedKeys != nil {
+				folded := foldName(key)
+				if previous, exists := foldedKeys[folded]; exists {
+					d.path = append(d.path, key)
+					conflictPath := pointer(d.path)
+					d.path = d.path[:len(d.path)-1]
+					return nil, &conflictingKeyError{path: conflictPath, first: previous, second: key}
+				}
+				foldedKeys[folded] = key
 			}
 			value, err := d.decodeChild(key, depth+1)
 			if err != nil {
@@ -189,3 +213,34 @@ type duplicateKeyError struct {
 
 func (e *duplicateKeyError) Error() string       { return fmt.Sprintf("duplicate object key %q", e.key) }
 func (e *duplicateKeyError) JSONPointer() string { return e.path }
+
+type conflictingKeyError struct {
+	path   string
+	first  string
+	second string
+}
+
+func (e *conflictingKeyError) Error() string {
+	return fmt.Sprintf("conflicting object keys %q and %q differ only by case", e.first, e.second)
+}
+
+func (e *conflictingKeyError) JSONPointer() string { return e.path }
+
+func foldName(name string) string {
+	var folded strings.Builder
+	folded.Grow(len(name))
+	for _, r := range name {
+		folded.WriteRune(foldRune(r))
+	}
+	return folded.String()
+}
+
+func foldRune(r rune) rune {
+	for {
+		next := unicode.SimpleFold(r)
+		if next <= r {
+			return next
+		}
+		r = next
+	}
+}
