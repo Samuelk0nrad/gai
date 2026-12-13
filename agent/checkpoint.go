@@ -65,6 +65,9 @@ type Durability struct {
 	Commit             func(context.Context, uint64, Checkpoint) error
 	// DeferredApprovals explicitly selects persisted approvals instead of the
 	// in-process resolver. A missing resolver otherwise retains refusal behavior.
+	// It pauses the run until Resume supplies decisions. For approvals that
+	// finish the turn instead, use Definition.DetachedApprovals; the two
+	// cannot be combined.
 	DeferredApprovals bool
 }
 
@@ -565,11 +568,17 @@ func validateDurability(a *Agent, input RunInput) error {
 	if err := validateMiddleware(a.def.Middleware); err != nil {
 		return err
 	}
+	if d.DeferredApprovals && a.def.DetachedApprovals != nil {
+		return fmt.Errorf("%w: DeferredApprovals cannot be combined with DetachedApprovals", ErrDurability)
+	}
 	seen := map[string]bool{PrimaryStageID: true}
 	for _, mw := range a.def.Middleware {
 		m, ok := mw.(*AgentMiddleware)
 		if !ok || m == nil || m.config.ID == "" || seen[m.config.ID] {
 			return ErrUnsupportedDurableMiddleware
+		}
+		if d.DeferredApprovals && m.agent != nil && m.agent.def.DetachedApprovals != nil {
+			return fmt.Errorf("%w: DeferredApprovals cannot be combined with DetachedApprovals", ErrDurability)
 		}
 		seen[m.config.ID] = true
 	}
@@ -727,6 +736,9 @@ func (a *Agent) Resume(ctx context.Context, checkpoint Checkpoint, input ResumeI
 		if err := primary.Continuation.LimitError(l); err != nil {
 			return nil, err
 		}
+		if err := requireDetachedApprovals(primary, l); err != nil {
+			return nil, err
+		}
 	}
 	for i, item := range a.def.Middleware {
 		stage := checkpoint.Stages[i+1]
@@ -736,6 +748,9 @@ func (a *Agent) Resume(ctx context.Context, checkpoint Checkpoint, input ResumeI
 				return nil, err
 			}
 			if err := stage.Continuation.LimitError(child); err != nil {
+				return nil, err
+			}
+			if err := requireDetachedApprovals(stage, child); err != nil {
 				return nil, err
 			}
 		}

@@ -192,7 +192,7 @@ func parseTruncatedToolText(text string) (kept string, original int, ok bool) {
 func rejectOversizedToolResult(result ToolResult) ToolResult {
 	message := "tool output too large"
 	kinds := []error{ErrToolOutputLimit}
-	for _, refusal := range []error{ErrToolDenied, ErrToolApprovalRequired} {
+	for _, refusal := range toolRefusals {
 		if errors.Is(result.Err, refusal) {
 			kinds = append(kinds, refusal)
 			message = refusal.Error()
@@ -204,7 +204,7 @@ func rejectOversizedToolResult(result ToolResult) ToolResult {
 // safeToolErrorKinds retains framework classifications without arbitrary error causes.
 func safeToolErrorKinds(err error) []error {
 	var kinds []error
-	for _, candidate := range []error{ErrToolOutputLimit, ErrToolResultRejected, ErrToolDenied, ErrToolApprovalRequired, context.DeadlineExceeded, context.Canceled} {
+	for _, candidate := range []error{ErrToolOutputLimit, ErrToolResultRejected, ErrToolDenied, ErrToolApprovalRequired, ErrToolInputInvalid, context.DeadlineExceeded, context.Canceled} {
 		if errors.Is(err, candidate) {
 			kinds = append(kinds, candidate)
 		}
@@ -212,9 +212,13 @@ func safeToolErrorKinds(err error) []error {
 	return kinds
 }
 
+// toolRefusals classify calls refused before invocation. Output filtering
+// keeps them, so a processor cannot turn a refused call into a success.
+var toolRefusals = []error{ErrToolDenied, ErrToolApprovalRequired, ErrToolInputInvalid}
+
 // preserveToolRefusal keeps authorization failure independent of output filtering.
 func preserveToolRefusal(original, processed ToolResult) ToolResult {
-	for _, refusal := range []error{ErrToolDenied, ErrToolApprovalRequired} {
+	for _, refusal := range toolRefusals {
 		if errors.Is(original.Err, refusal) && !errors.Is(processed.Err, refusal) {
 			kinds := append(safeToolErrorKinds(processed.Err), refusal)
 			processed = ToolResult{Err: safeToolError{text: processed.String(), kind: errors.Join(kinds...)}}

@@ -41,6 +41,8 @@ func (a *Agent) restoreCheckpointLoop(stage StageCheckpoint) (*loop.Loop, error)
 	l.Media = a.def.Media
 	l.ToolPolicy = a.def.ToolPolicy
 	l.ToolApprovalResolver = a.def.ToolApprovalResolver
+	l.ToolApprovalPreparer = a.def.ToolApprovalPreparer
+	l.DetachedApprovals = a.def.DetachedApprovals
 	l.TokenCounter = a.def.TokenCounter
 	l.RetryPolicy = cloneRetryPolicy(a.def.RetryPolicy)
 	l.MaxLoopIterations = settings.MaxIterations

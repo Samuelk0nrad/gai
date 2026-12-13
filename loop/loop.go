@@ -69,8 +69,22 @@ type Loop struct {
 	// ToolPolicy authorizes calls before scheduling. Nil allows registered tools.
 	ToolPolicy ToolPolicy
 	// ToolApprovalResolver resolves policy-required approvals within a live run.
-	// Nil refuses those calls with ErrToolApprovalRequired.
+	// Nil refuses those calls with ErrToolApprovalRequired. It is not called
+	// when DetachedApprovals is set or ContinuationControl.DeferredApprovals
+	// persists approvals instead.
 	ToolApprovalResolver ToolApprovalResolver
+	// ToolApprovalPreparer validates and describes approval-required calls
+	// before any approval request is created, in every approval mode. Nil
+	// creates requests without a preview.
+	ToolApprovalPreparer ToolApprovalPreparer
+	// DetachedApprovals hands approval-required calls to the application
+	// without waiting or pausing: the call does not run, the request is saved
+	// with DetachedApprovals.Create, and the model receives a synthetic result
+	// so the turn finishes normally. ResolveDetachedApproval later runs an
+	// approved call without another model request. Nil keeps the resolver or
+	// deferred behavior. It cannot be combined with
+	// ContinuationControl.DeferredApprovals.
+	DetachedApprovals *DetachedApprovals
 	// ToolChoice controls whether and how the model may call Tools.
 	ToolChoice ai.ToolChoice
 	// ToolTransport controls whether Tools are serialized into AIRequest.Tools.
@@ -134,6 +148,17 @@ func (l *Loop) Validate() error {
 	}
 	if l.ToolApprovalResolver != nil && nilImplementation(l.ToolApprovalResolver) {
 		return fmt.Errorf("%w: typed nil resolver", ErrToolApproval)
+	}
+	if l.ToolApprovalPreparer != nil && nilImplementation(l.ToolApprovalPreparer) {
+		return fmt.Errorf("%w: typed nil preparer", ErrToolApproval)
+	}
+	if l.DetachedApprovals != nil {
+		if err := l.DetachedApprovals.Validate(); err != nil {
+			return err
+		}
+		if l.Continuation != nil && l.Continuation.DeferredApprovals {
+			return fmt.Errorf("%w: detached and deferred approvals cannot be combined", ErrDetachedApproval)
+		}
 	}
 	if err := l.ToolExecution.Validate(); err != nil {
 		return err

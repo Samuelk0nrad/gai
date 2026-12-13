@@ -79,6 +79,17 @@ type Definition struct {
 	// ToolApprovalResolver resolves approvals within a live workflow. Nil refuses
 	// approval-required calls. Shared policies/resolvers must be concurrency-safe.
 	ToolApprovalResolver loop.ToolApprovalResolver
+	// ToolApprovalPreparer validates and describes approval-required calls
+	// before an approval request is created, in every approval mode. A
+	// rejected input becomes the call's tool error instead of a request.
+	ToolApprovalPreparer loop.ToolApprovalPreparer
+	// DetachedApprovals hands approval-required calls to application storage
+	// without waiting or pausing: the call does not run and the model
+	// receives a synthetic awaiting-approval result, so the turn finishes.
+	// Agent.ResolveDetachedApproval later runs an approved call without a
+	// model request. It takes precedence over ToolApprovalResolver and cannot
+	// be combined with Durability.DeferredApprovals. See loop.DetachedApprovals.
+	DetachedApprovals *loop.DetachedApprovals
 	// ToolChoice requests model tool selection; ToolPolicy authorizes execution.
 	// The zero value uses the loop/provider default. Run overrides replace it atomically.
 	ToolChoice ai.ToolChoice
@@ -336,6 +347,8 @@ func (a *Agent) newLoop(ctx context.Context, input RunInput, execution resolvedE
 	l.ToolExecution = execution.toolExecution
 	l.ToolPolicy = execution.toolPolicy
 	l.ToolApprovalResolver = execution.toolApprovalResolver
+	l.ToolApprovalPreparer = execution.toolApprovalPreparer
+	l.DetachedApprovals = execution.detachedApprovals
 	l.RetryPolicy = execution.retryPolicy
 	return l, nil
 }

@@ -82,6 +82,8 @@ type resolvedExecution struct {
 	toolExecution             loop.ToolExecutionConfig
 	toolPolicy                loop.ToolPolicy
 	toolApprovalResolver      loop.ToolApprovalResolver
+	toolApprovalPreparer      loop.ToolApprovalPreparer
+	detachedApprovals         *loop.DetachedApprovals
 	toolChoice                ai.ToolChoice
 	responseFormat            ai.ResponseFormat
 	reasoning                 ai.ReasoningConfig
@@ -102,6 +104,8 @@ func resolveExecution(def Definition, overrides *ExecutionOverrides) (resolvedEx
 		model: def.Model, limits: def.Limits, tools: def.Tools,
 		toolExecution: def.ToolExecution, toolPolicy: def.ToolPolicy,
 		toolApprovalResolver: def.ToolApprovalResolver,
+		toolApprovalPreparer: def.ToolApprovalPreparer,
+		detachedApprovals:    def.DetachedApprovals,
 		toolChoice:           def.ToolChoice, responseFormat: def.ResponseFormat,
 		reasoning: def.Reasoning, counter: def.TokenCounter,
 		requestBudget:     def.RequestBudget,
@@ -172,6 +176,14 @@ func resolveExecution(def Definition, overrides *ExecutionOverrides) (resolvedEx
 	}
 	if r.toolApprovalResolver != nil && nilDependency(r.toolApprovalResolver) {
 		return resolvedExecution{}, fmt.Errorf("%w: %w: typed nil resolver", ErrInvalidExecutionConfig, loop.ErrToolApproval)
+	}
+	if r.toolApprovalPreparer != nil && nilDependency(r.toolApprovalPreparer) {
+		return resolvedExecution{}, fmt.Errorf("%w: %w: typed nil preparer", ErrInvalidExecutionConfig, loop.ErrToolApproval)
+	}
+	if r.detachedApprovals != nil {
+		if err := r.detachedApprovals.Validate(); err != nil {
+			return resolvedExecution{}, fmt.Errorf("%w: %w", ErrInvalidExecutionConfig, err)
+		}
 	}
 	if r.limits.MaxTokens < 0 {
 		return resolvedExecution{}, fmt.Errorf("%w: MaxTokens must be non-negative", ErrInvalidExecutionConfig)
@@ -255,6 +267,7 @@ func cloneDefinition(def Definition) Definition {
 	def.ToolChoice = cloneToolChoice(def.ToolChoice)
 	def.ResponseFormat = cloneResponseFormat(def.ResponseFormat)
 	def.RetryPolicy = cloneRetryPolicy(def.RetryPolicy)
+	def.DetachedApprovals = clonePointer(def.DetachedApprovals)
 	def.ToolDefinitionOptions = append([]tooldefinitions.Option(nil), def.ToolDefinitionOptions...)
 	def.Middleware = append([]Middleware(nil), def.Middleware...)
 	return def
