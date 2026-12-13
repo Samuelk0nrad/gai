@@ -265,7 +265,10 @@ The loop sends definitions to the model, executes requested calls, appends tool 
 Use `ToolExecution` to set concurrency and default handler deadlines, and
 `loop.WithToolOptions` for per-tool traits, serial execution, timeouts, or a shared
 guard. `ToolPolicy` authorizes before admission; `ToolApprovalResolver` handles
-in-process approval. `ToolResultProcessor` transforms output before it reaches
+in-process approval, `ToolApprovalPreparer` validates and previews approval
+requests, and `DetachedApprovals` finishes the turn with a pending approval that
+`ResolveDetachedApproval` runs later without another model call.
+`ToolResultProcessor` transforms output before it reaches
 events, conversation history, and loop telemetry. These settings are available
 on both `loop.Loop` and `agent.Definition`, with per-run agent overrides. See
 [tool execution and migration](docs/tool-execution.md) for examples, terminal
