@@ -90,18 +90,18 @@ func (s Schema) validateConfiguration() error {
 const maxDecodeNestingDepth = 1000
 
 func decodeDocument(raw json.RawMessage) (any, error) {
-	return decodeDocumentWithOptions(raw, false)
+	return decodeDocumentForTarget(raw, nil)
 }
 
-func decodeOutputDocument(raw json.RawMessage) (any, error) {
-	return decodeDocumentWithOptions(raw, true)
+func decodeOutputDocument[T any](raw json.RawMessage) (any, error) {
+	return decodeDocumentForTarget(raw, reflect.TypeFor[T]())
 }
 
-func decodeDocumentWithOptions(raw json.RawMessage, rejectCaseInsensitiveKeys bool) (any, error) {
+func decodeDocumentForTarget(raw json.RawMessage, target reflect.Type) (any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	state := documentDecoder{decoder: decoder, rejectCaseInsensitiveKeys: rejectCaseInsensitiveKeys}
-	value, err := state.decodeValue(0)
+	state := documentDecoder{decoder: decoder}
+	value, err := state.decodeValue(0, target)
 	if err != nil {
 		return nil, err
 	}
@@ -115,12 +115,11 @@ func decodeDocumentWithOptions(raw json.RawMessage, rejectCaseInsensitiveKeys bo
 }
 
 type documentDecoder struct {
-	decoder                   *json.Decoder
-	path                      []string
-	rejectCaseInsensitiveKeys bool
+	decoder *json.Decoder
+	path    []string
 }
 
-func (d *documentDecoder) decodeValue(depth int) (any, error) {
+func (d *documentDecoder) decodeValue(depth int, target reflect.Type) (any, error) {
 	token, err := d.decoder.Token()
 	if err != nil {
 		return nil, err
@@ -132,12 +131,15 @@ func (d *documentDecoder) decodeValue(depth int) (any, error) {
 	if depth >= maxDecodeNestingDepth {
 		return nil, fmt.Errorf("maximum nesting depth of %d exceeded", maxDecodeNestingDepth)
 	}
+	target = decodingTargetType(target)
 	switch delim {
 	case '{':
 		object := make(map[string]any)
-		var foldedKeys map[string]string
-		if d.rejectCaseInsensitiveKeys {
-			foldedKeys = make(map[string]string)
+		var fields jsonFieldSet
+		var seenFields map[*jsonTargetField]string
+		if target != nil && target.Kind() == reflect.Struct {
+			fields = cachedJSONFields(target)
+			seenFields = make(map[*jsonTargetField]string)
 		}
 		for d.decoder.More() {
 			keyToken, err := d.decoder.Token()
@@ -154,17 +156,29 @@ func (d *documentDecoder) decodeValue(depth int) (any, error) {
 				d.path = d.path[:len(d.path)-1]
 				return nil, &duplicateKeyError{path: duplicatePath, key: key}
 			}
-			if foldedKeys != nil {
-				folded := foldName(key)
-				if previous, exists := foldedKeys[folded]; exists {
-					d.path = append(d.path, key)
-					conflictPath := pointer(d.path)
-					d.path = d.path[:len(d.path)-1]
-					return nil, &conflictingKeyError{path: conflictPath, first: previous, second: key}
+			var childTarget reflect.Type
+			if target != nil {
+				switch target.Kind() {
+				case reflect.Map:
+					childTarget = target.Elem()
+				case reflect.Struct:
+					field := fields.exact[key]
+					if field == nil {
+						field = fields.folded[foldName(key)]
+					}
+					if field != nil {
+						if previous, exists := seenFields[field]; exists {
+							d.path = append(d.path, key)
+							conflictPath := pointer(d.path)
+							d.path = d.path[:len(d.path)-1]
+							return nil, &conflictingKeyError{path: conflictPath, first: previous, second: key}
+						}
+						seenFields[field] = key
+						childTarget = field.typ
+					}
 				}
-				foldedKeys[folded] = key
 			}
-			value, err := d.decodeChild(key, depth+1)
+			value, err := d.decodeChild(key, depth+1, childTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -177,7 +191,18 @@ func (d *documentDecoder) decodeValue(depth int) (any, error) {
 	case '[':
 		array := make([]any, 0)
 		for d.decoder.More() {
-			value, err := d.decodeChild(strconv.Itoa(len(array)), depth+1)
+			var childTarget reflect.Type
+			if target != nil {
+				switch target.Kind() {
+				case reflect.Slice:
+					childTarget = target.Elem()
+				case reflect.Array:
+					if len(array) < target.Len() {
+						childTarget = target.Elem()
+					}
+				}
+			}
+			value, err := d.decodeChild(strconv.Itoa(len(array)), depth+1, childTarget)
 			if err != nil {
 				return nil, err
 			}
@@ -192,9 +217,9 @@ func (d *documentDecoder) decodeValue(depth int) (any, error) {
 	}
 }
 
-func (d *documentDecoder) decodeChild(part string, depth int) (any, error) {
+func (d *documentDecoder) decodeChild(part string, depth int, target reflect.Type) (any, error) {
 	d.path = append(d.path, part)
-	value, err := d.decodeValue(depth)
+	value, err := d.decodeValue(depth, target)
 	d.path = d.path[:len(d.path)-1]
 	return value, err
 }

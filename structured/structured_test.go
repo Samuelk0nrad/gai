@@ -187,6 +187,43 @@ func TestDecodeRejectsCaseInsensitiveFieldConflictsBeforeTypedDecode(t *testing.
 	}
 }
 
+func TestDecodeAllowsCaseDistinctKeysWhenTargetKeepsThemSeparate(t *testing.T) {
+	schema, err := structured.Raw("answer", json.RawMessage(`{
+		"type":"object",
+		"properties":{"count":{"type":"integer"},"Count":{"type":"integer"}},
+		"required":["count","Count"],
+		"additionalProperties":false
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := json.RawMessage(`{"count":1,"Count":2}`)
+
+	t.Run("map", func(t *testing.T) {
+		result, err := (structured.Spec[map[string]int]{Schema: schema}).Decode(raw)
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if result.Value["count"] != 1 || result.Value["Count"] != 2 {
+			t.Fatalf("value = %#v, want both case-distinct keys", result.Value)
+		}
+	})
+
+	t.Run("struct", func(t *testing.T) {
+		type answer struct {
+			Lower int `json:"count"`
+			Upper int `json:"Count"`
+		}
+		result, err := (structured.Spec[answer]{Schema: schema}).Decode(raw)
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if result.Value.Lower != 1 || result.Value.Upper != 2 {
+			t.Fatalf("value = %#v, want both case-distinct fields", result.Value)
+		}
+	})
+}
+
 func TestDecodeBoundsNestingDepth(t *testing.T) {
 	schema, err := structured.Raw("any", json.RawMessage(`{}`))
 	if err != nil {

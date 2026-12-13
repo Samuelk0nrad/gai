@@ -59,7 +59,7 @@ func (s Spec[T]) Decode(raw json.RawMessage) (Result[T], error) {
 	if err := s.ValidateSpec(); err != nil {
 		return zero, err
 	}
-	instance, err := decodeOutputDocument(raw)
+	instance, err := decodeOutputDocument[T](raw)
 	if err != nil {
 		return zero, &DecodeError{Path: errorPath(err), JSON: cloneJSON(raw), Err: err}
 	}
