@@ -102,7 +102,7 @@ func preserveGenerateContentSchemaNumbers(config *genai.GenerateContentConfig) {
 						continue
 					}
 					if declaration, ok := mapSliceItem(declarations, j); ok {
-						declaration["parametersJsonSchema"] = schema
+						declaration["parametersJsonSchema"] = cloneJSONValue(schema)
 					}
 				}
 			}

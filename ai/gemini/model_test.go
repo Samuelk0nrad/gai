@@ -631,6 +631,53 @@ func TestGenerateContentConfigDoesNotMutateSharedResponseSchema(t *testing.T) {
 	}
 }
 
+func TestGenerateContentConfigDoesNotMutateSharedToolSchema(t *testing.T) {
+	sharedMaximum := map[string]any{"maximum": json.Number("10")}
+	sharedSchema := map[string]any{
+		"properties": map[string]any{"value": sharedMaximum},
+	}
+	config := &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{
+			FunctionDeclarations: []*genai.FunctionDeclaration{{
+				ParametersJsonSchema: sharedSchema,
+			}},
+		}},
+		HTTPOptions: &genai.HTTPOptions{
+			ExtrasRequestProvider: func(body map[string]any) map[string]any {
+				tools := body["tools"].([]any)
+				tool := tools[0].(map[string]any)
+				declarations := tool["functionDeclarations"].([]any)
+				declaration := declarations[0].(map[string]any)
+				schema := declaration["parametersJsonSchema"].(map[string]any)
+				properties := schema["properties"].(map[string]any)
+				value := properties["value"].(map[string]any)
+				value["maximum"] = json.Number("20")
+				return body
+			},
+		},
+	}
+
+	preserveGenerateContentSchemaNumbers(config)
+	body := config.HTTPOptions.ExtrasRequestProvider(map[string]any{
+		"tools": []any{map[string]any{
+			"functionDeclarations": []any{map[string]any{}},
+		}},
+	})
+	tools := body["tools"].([]any)
+	tool := tools[0].(map[string]any)
+	declarations := tool["functionDeclarations"].([]any)
+	declaration := declarations[0].(map[string]any)
+	schema := declaration["parametersJsonSchema"].(map[string]any)
+	properties := schema["properties"].(map[string]any)
+	value := properties["value"].(map[string]any)
+	if got := value["maximum"]; got != json.Number("20") {
+		t.Fatalf("request schema maximum = %v, want 20", got)
+	}
+	if got := sharedMaximum["maximum"]; got != json.Number("10") {
+		t.Fatalf("shared schema maximum = %v, want 10", got)
+	}
+}
+
 func TestSchemaNumbersRetainPrecisionAcrossGeminiTransports(t *testing.T) {
 	const exact = "9007199254740993"
 	requests := 0
