@@ -515,7 +515,17 @@ func (d *durableLoop) deferredApprovals(ctx context.Context, l *Loop, tasks []sc
 			continue
 		}
 		if inv.Approval == nil {
-			inv.Approval = &ToolApprovalRequest{ID: newIdentity(), Input: ToolPolicyInput{Call: inv.Call.Clone(), Traits: task.options.Traits}, Decision: task.execution.Decision}
+			request := ToolApprovalRequest{ID: newIdentity(), Input: ToolPolicyInput{Call: inv.Call.Clone(), Traits: task.options.Traits}, Decision: task.execution.Decision}
+			// A rejected input is refused without a persisted request, so it
+			// never pauses the run.
+			ok, err := l.prepareApproval(ctx, task, &request)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			inv.Approval = &request
 		}
 		task.execution.ApprovalID = inv.Approval.ID
 		if inv.ApprovalDecision == nil {

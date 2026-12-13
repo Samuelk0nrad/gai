@@ -14,6 +14,15 @@ var (
 	ErrToolApprovalRequired = errors.New("tool approval required")
 	// ErrToolApproval identifies resolver failures and mismatched responses.
 	ErrToolApproval = errors.New("tool approval failed")
+	// ErrToolInputInvalid identifies a call that a ToolApprovalPreparer
+	// rejected before any approval request was created.
+	ErrToolInputInvalid = errors.New("invalid tool input")
+	// ErrDetachedApproval identifies an invalid detached approval record,
+	// resolution or configuration.
+	ErrDetachedApproval = errors.New("invalid detached tool approval")
+	// ErrDetachedApprovalConflict reports a detached approval that another
+	// command, or a different decision, already resolved.
+	ErrDetachedApprovalConflict = errors.New("detached tool approval was resolved by another command")
 	// ErrToolResultRejected identifies withheld output after processing.
 	ErrToolResultRejected = errors.New("tool output rejected")
 	// ErrToolOutputLimit is a safe replacement for oversized output.

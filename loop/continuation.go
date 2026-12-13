@@ -79,6 +79,11 @@ type InvocationRecord struct {
 	CanceledBySteering bool                  `json:"canceled_by_steering,omitempty"`
 	Approval           *ToolApprovalRequest  `json:"approval,omitempty"`
 	ApprovalDecision   *ToolApprovalDecision `json:"approval_decision,omitempty"`
+	// DetachedApproval marks a call handed off as a detached approval. Once
+	// saved, the call never runs within the loop: its outcome is the
+	// synthetic awaiting-approval result, and recovery submits the same
+	// request again. Steering does not cancel it.
+	DetachedApproval *ToolApprovalRequest `json:"detached_approval,omitempty"`
 }
 
 // Generation is semantic accepted state, not a serialized runtime Iteration.
@@ -193,6 +198,10 @@ func cloneInvocationRecord(inv InvocationRecord) InvocationRecord {
 	if inv.ApprovalDecision != nil {
 		decision := *inv.ApprovalDecision
 		inv.ApprovalDecision = &decision
+	}
+	if inv.DetachedApproval != nil {
+		request := inv.DetachedApproval.Clone()
+		inv.DetachedApproval = &request
 	}
 	return inv
 }
@@ -339,6 +348,12 @@ func (g Generation) validate(ids map[string]bool, deep bool) error {
 			return ErrContinuation
 		}
 		if inv.ApprovalDecision != nil && (inv.Approval == nil || inv.ApprovalDecision.RequestID != inv.Approval.ID) {
+			return ErrContinuation
+		}
+		if inv.DetachedApproval != nil && (inv.Approval != nil || inv.DetachedApproval.ID == "" || !sameJSON(inv.DetachedApproval.Input.Call, inv.Call) || inv.DetachedApproval.Preview.validate() != nil) {
+			return ErrContinuation
+		}
+		if inv.Approval != nil && inv.Approval.Preview.validate() != nil {
 			return ErrContinuation
 		}
 	}
@@ -567,8 +582,9 @@ func (c *Continuation) CancelUnstarted() error {
 // CancelPlanned resolves every planned call of the pending plan as canceled by
 // steering and returns the changed records. Unlike CancelUnstarted it leaves
 // dispatched calls alone, because in a running loop they are in progress rather
-// than uncertain. It changes the pending invocation records in place, so the
-// caller must own them.
+// than uncertain. A call handed off as a detached approval is not canceled
+// either: its approval request already exists, so its outcome is fixed. It
+// changes the pending invocation records in place, so the caller must own them.
 func (c *Continuation) CancelPlanned() []InvocationRecord {
 	if c.Pending == nil {
 		return nil
@@ -576,7 +592,7 @@ func (c *Continuation) CancelPlanned() []InvocationRecord {
 	var canceled []InvocationRecord
 	for i := range c.Pending.Invocations {
 		inv := &c.Pending.Invocations[i]
-		if inv.Disposition != InvocationPlanned {
+		if inv.Disposition != InvocationPlanned || inv.DetachedApproval != nil {
 			continue
 		}
 		inv.Disposition = InvocationCompleted
