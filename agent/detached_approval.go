@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/Samuelk0nrad/gai"
 	"github.com/Samuelk0nrad/gai/loop"
 )
 
@@ -34,7 +33,7 @@ type DetachedApprovalInput struct {
 // on that stage's agent. Observations use the record's RunID unless ctx
 // already carries an observation run ID.
 func (a *Agent) ResolveDetachedApproval(ctx context.Context, approval loop.DetachedApproval, input DetachedApprovalInput) (loop.DetachedApproval, error) {
-	l, ctx, err := a.detachedApprovalLoop(ctx, approval, input.Execution)
+	l, err := a.detachedApprovalLoop(input.Execution)
 	if err != nil {
 		return approval, err
 	}
@@ -43,30 +42,31 @@ func (a *Agent) ResolveDetachedApproval(ctx context.Context, approval loop.Detac
 
 // RecoverDetachedApproval applies an explicit application assertion to a
 // detached approval whose outcome is unknown, and saves it with
-// Definition.DetachedApprovals.Commit. See loop.Loop.RecoverDetachedApproval.
+// Definition.DetachedApprovals.Commit. It neither calls the model nor runs the
+// tool, so it needs only that storage. See loop.Loop.RecoverDetachedApproval.
 func (a *Agent) RecoverDetachedApproval(ctx context.Context, approval loop.DetachedApproval, resolution loop.ToolRecoveryResolution) (loop.DetachedApproval, error) {
-	l, ctx, err := a.detachedApprovalLoop(ctx, approval, nil)
-	if err != nil {
-		return approval, err
+	if a == nil {
+		return approval, loop.ErrNilLoop
 	}
+	if a.def.DetachedApprovals == nil {
+		return approval, fmt.Errorf("%w: Definition.DetachedApprovals is not configured", loop.ErrDetachedApproval)
+	}
+	l := &loop.Loop{DetachedApprovals: a.def.DetachedApprovals}
 	return l.RecoverDetachedApproval(ctx, approval, resolution)
 }
 
 // detachedApprovalLoop builds a tool-only loop from the effective execution
 // settings. It has no prompt and never generates.
-func (a *Agent) detachedApprovalLoop(ctx context.Context, approval loop.DetachedApproval, overrides *ExecutionOverrides) (*loop.Loop, context.Context, error) {
+func (a *Agent) detachedApprovalLoop(overrides *ExecutionOverrides) (*loop.Loop, error) {
 	if a == nil {
-		return nil, ctx, loop.ErrNilLoop
+		return nil, loop.ErrNilLoop
 	}
 	execution, err := resolveExecution(a.def, cloneExecution(overrides))
 	if err != nil {
-		return nil, ctx, err
+		return nil, err
 	}
 	if execution.detachedApprovals == nil {
-		return nil, ctx, fmt.Errorf("%w: Definition.DetachedApprovals is not configured", loop.ErrDetachedApproval)
-	}
-	if _, ok := gai.ObservationRunIDFromContext(ctx); !ok && approval.RunID != "" {
-		ctx = gai.WithObservationRunID(ctx, approval.RunID)
+		return nil, fmt.Errorf("%w: Definition.DetachedApprovals is not configured", loop.ErrDetachedApproval)
 	}
 	l := &loop.Loop{
 		Model:               execution.model,
@@ -78,7 +78,7 @@ func (a *Agent) detachedApprovalLoop(ctx context.Context, approval loop.Detached
 		ObservationSink:     a.def.ObservationSink,
 		Media:               a.def.Media,
 	}
-	return l, ctx, nil
+	return l, nil
 }
 
 // requireDetachedApprovals fails before the ownership claim when a stage has a

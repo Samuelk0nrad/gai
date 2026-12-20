@@ -350,7 +350,7 @@ func (g Generation) validate(ids map[string]bool, deep bool) error {
 		if inv.ApprovalDecision != nil && (inv.Approval == nil || inv.ApprovalDecision.RequestID != inv.Approval.ID) {
 			return ErrContinuation
 		}
-		if inv.DetachedApproval != nil && (inv.Approval != nil || inv.DetachedApproval.ID == "" || !sameJSON(inv.DetachedApproval.Input.Call, inv.Call) || inv.DetachedApproval.Preview.validate() != nil) {
+		if marker := inv.DetachedApproval; marker != nil && (inv.Approval != nil || marker.ID == "" || marker.Decision.Action != ToolRequireApproval || !sameJSON(marker.Input.Call, inv.Call) || marker.Preview.validate() != nil) {
 			return ErrContinuation
 		}
 		if inv.Approval != nil && inv.Approval.Preview.validate() != nil {
@@ -466,6 +466,8 @@ type ToolRecoveryResolution struct {
 }
 
 // ResolveRecovery applies explicit resolutions to uncertain invocations only.
+// For an invocation handed off as a detached approval, UseVerifiedResult
+// requires ToolNotStarted and keeps the handoff's approval fields.
 func (c *Continuation) ResolveRecovery(resolutions []ToolRecoveryResolution) error {
 	seen := map[string]bool{}
 	for _, resolution := range resolutions {
@@ -497,11 +499,23 @@ func (c *Continuation) ResolveRecovery(resolutions []ToolRecoveryResolution) err
 			if err := (ai.Message{Role: ai.RoleTool, Parts: []ai.ContentPart{{Kind: ai.ContentToolResult, ToolResult: resolution.Result}}}).Validate(); err != nil {
 				return fmt.Errorf("%w: %w", ErrContinuation, err)
 			}
+			execution := resolution.Execution
+			if marker := inv.DetachedApproval; marker != nil {
+				// A handed-off call never runs within the run, and its
+				// result stays the synthetic handoff, whatever recovery
+				// supplies for the execution's provenance.
+				if execution.State != ToolNotStarted {
+					return ErrContinuation
+				}
+				execution.Decision = marker.Decision
+				execution.ApprovalID = marker.ID
+				execution.Approval = ToolDecision{Action: ToolRequireApproval, Code: approvalDetachedCode}
+			}
 			// The checkpoint owns its copy; the caller may reuse its value.
 			result := *resolution.Result
 			result.Parts = ai.CloneParts(result.Parts)
 			inv.Result = &result
-			inv.Execution = resolution.Execution
+			inv.Execution = execution
 			inv.ProcessingFailed = false
 			inv.Disposition = InvocationCompleted
 		case ReplayInvocation, ConfirmNotExecuted:

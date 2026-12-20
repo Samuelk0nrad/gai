@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Samuelk0nrad/gai/agent"
 	"github.com/Samuelk0nrad/gai/ai"
@@ -248,6 +249,44 @@ func TestDurableDetachedApprovalSurvivesRecovery(t *testing.T) {
 	defer mu.Unlock()
 	if len(seen) != 1 || seen[0].InvocationID != invocation.ID || seen[0].RunID != "logical-run" || seen[0].StageID != agent.PrimaryStageID || seen[0].Attempt != 1 {
 		t.Fatalf("handler identity: %+v", seen)
+	}
+}
+
+// Recovery neither calls the model nor runs the tool, so it works when runs
+// supply their model through per-run overrides.
+func TestRecoverDetachedApprovalNeedsNoModel(t *testing.T) {
+	records := &approvalRecords{}
+	call := ai.ToolCall{Type: "function", ID: "call-1", Name: "send_email", Args: json.RawMessage(`{}`)}
+	dispatched := loop.DetachedApproval{
+		Version: loop.DetachedApprovalVersion, Revision: 2, RunID: "run-1",
+		Request:     loop.ToolApprovalRequest{ID: "r1", Input: loop.ToolPolicyInput{Call: call}, Decision: loop.ToolDecision{Action: loop.ToolRequireApproval}},
+		Disposition: loop.InvocationDispatched, CommandID: "tap-1",
+		Decision: &loop.ToolApprovalDecision{RequestID: "r1", Approved: true}, Attempt: 1,
+		DispatchID: "d1", DispatchedAt: time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC),
+		Execution: loop.ToolExecution{ApprovalID: "r1", State: loop.ToolRunning},
+	}
+	if err := dispatched.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	records.records = map[string]loop.DetachedApproval{"r1": dispatched}
+	def := durableDefinition(nil, durableTool(t, "send_email", func(context.Context, ai.ToolCall) (string, error) {
+		t.Error("recovery ran the tool")
+		return "", nil
+	}))
+	def.Model = nil // runs would supply it through Execution.Model
+	def.DetachedApprovals = records.config()
+	worker := agent.New(def)
+	recovered, err := worker.RecoverDetachedApproval(t.Context(), dispatched, loop.ToolRecoveryResolution{InvocationID: "r1", Action: loop.ConfirmNotExecuted})
+	if err != nil || !recovered.Pending() || recovered.Revision != 3 || !records.only(t).Pending() {
+		t.Fatalf("err=%v %+v", err, recovered)
+	}
+	if _, err := worker.ResolveDetachedApproval(t.Context(), recovered, approveRecord(recovered, "tap-2")); !errors.Is(err, loop.ErrModelNotConfigured) {
+		t.Fatal("a resolution without a model or override", err)
+	}
+	def.DetachedApprovals = nil
+	bare := agent.New(def)
+	if _, err := bare.RecoverDetachedApproval(t.Context(), dispatched, loop.ToolRecoveryResolution{InvocationID: "r1", Action: loop.ConfirmNotExecuted}); !errors.Is(err, loop.ErrDetachedApproval) {
+		t.Fatal("recovery without detached storage", err)
 	}
 }
 

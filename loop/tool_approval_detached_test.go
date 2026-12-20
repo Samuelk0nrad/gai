@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Samuelk0nrad/gai"
@@ -482,7 +483,8 @@ func TestResolveDetachedApprovalRunsSavedCallOnce(t *testing.T) {
 	}), DetachedApprovals: store.config(t)}
 	record := handoff(t, l, store, "send_email")
 	before := policies.Load()
-	ctx := gai.WithObservationRunID(t.Context(), "run-1")
+	// No observation run ID in ctx: observations fall back to the record's.
+	ctx := t.Context()
 
 	done, err := l.ResolveDetachedApproval(ctx, record, approve(record, "tap-1"))
 	if err != nil {
@@ -501,7 +503,7 @@ func TestResolveDetachedApprovalRunsSavedCallOnce(t *testing.T) {
 	if execution.State != ToolSucceeded || execution.Output != ToolOutputChanged || execution.Decision.Code != "external_write" || execution.Approval.Code != "approval_granted" || execution.ApprovalID != record.Request.ID {
 		t.Fatalf("execution: %+v", execution)
 	}
-	if store.commitCount() != 2 || store.commits[0].Disposition != InvocationDispatched || store.commits[0].Execution.State != ToolRunning || store.commits[0].DispatchedAt.IsZero() || !done.DispatchedAt.Equal(store.commits[0].DispatchedAt) {
+	if store.commitCount() != 2 || store.commits[0].Disposition != InvocationDispatched || store.commits[0].Execution.State != ToolRunning || store.commits[0].DispatchedAt.IsZero() || !done.DispatchedAt.Equal(store.commits[0].DispatchedAt) || store.commits[0].DispatchID == "" || done.DispatchID != store.commits[0].DispatchID {
 		t.Fatalf("commits: %+v", store.commits)
 	}
 	if saved := store.only(t); saved.Revision != 3 || saved.Result.Text() != "sent [processed]" {
@@ -713,13 +715,16 @@ func TestResolveDetachedApprovalUncertainOutcomes(t *testing.T) {
 			t.Fatal("redelivery must not run an uncertain call again", err)
 		}
 		recovered, err := l.RecoverDetachedApproval(t.Context(), got, ToolRecoveryResolution{InvocationID: pending.Request.ID, Action: ConfirmNotExecuted})
-		if err != nil || !recovered.Pending() || recovered.Attempt != 1 || !recovered.DispatchedAt.IsZero() {
+		if err != nil || !recovered.Pending() || recovered.Attempt != 1 || !recovered.DispatchedAt.IsZero() || recovered.DispatchID != "" {
 			t.Fatalf("recover: err=%v %+v", err, recovered)
 		}
 		block.Store(false)
 		done, err := l.ResolveDetachedApproval(t.Context(), recovered, approve(pending, "tap-2"))
 		if err != nil || done.Attempt != 2 || done.Result.Text() != "done" {
 			t.Fatalf("err=%v %+v", err, done)
+		}
+		if done.DispatchID == "" || done.DispatchID == got.DispatchID {
+			t.Fatalf("dispatch IDs %q and %q are not unique", got.DispatchID, done.DispatchID)
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -786,10 +791,14 @@ func TestResolveDetachedApprovalUncertainOutcomes(t *testing.T) {
 		}
 	})
 	t.Run("own timeout", func(t *testing.T) {
-		timeout := time.Millisecond
+		// The handler reports its own deadline as exceeded, so the outcome
+		// does not depend on when the goroutine is scheduled.
+		timeout := time.Minute
 		tool := schedulerTool(t, "write", ToolOptions{Timeout: &timeout}, func(ctx context.Context, _ ai.ToolCall) (string, error) {
-			<-ctx.Done()
-			return "", ctx.Err()
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > timeout {
+				t.Error("registration timeout not applied")
+			}
+			return "", context.DeadlineExceeded
 		})
 		store := newApprovalStore()
 		l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: store.config(t)}
@@ -916,21 +925,28 @@ func TestDetachedApprovalValidate(t *testing.T) {
 	result := &ai.ToolResult{ToolCallID: "c", Name: "write", Parts: ai.TextParts("ok")}
 	approved := &ToolApprovalDecision{RequestID: "r", Approved: true}
 	at := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	dispatch := func(a *DetachedApproval) { a.DispatchID, a.DispatchedAt = "d1", at }
 	dispatched := valid.Clone()
-	dispatched.Disposition, dispatched.CommandID, dispatched.Decision, dispatched.Attempt, dispatched.DispatchedAt = InvocationDispatched, "x", approved, 1, at
+	dispatched.Disposition, dispatched.CommandID, dispatched.Decision, dispatched.Attempt = InvocationDispatched, "x", approved, 1
+	dispatch(&dispatched)
 	if err := dispatched.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	cases := map[string]func(*DetachedApproval){
 		"pending dispatch time": func(a *DetachedApproval) { a.DispatchedAt = at },
+		"pending dispatch id":   func(a *DetachedApproval) { a.DispatchID = "d1" },
 		"dispatched without time": func(a *DetachedApproval) {
-			a.Disposition, a.CommandID, a.Decision, a.Attempt = InvocationDispatched, "x", approved, 1
+			a.Disposition, a.CommandID, a.Decision, a.Attempt, a.DispatchID = InvocationDispatched, "x", approved, 1, "d1"
 		},
-		"executed without time": func(a *DetachedApproval) {
+		"dispatched without id": func(a *DetachedApproval) {
+			a.Disposition, a.CommandID, a.Decision, a.Attempt, a.DispatchedAt = InvocationDispatched, "x", approved, 1, at
+		},
+		"executed without dispatch": func(a *DetachedApproval) {
 			a.Disposition, a.CommandID, a.Decision, a.Attempt, a.Result = InvocationCompleted, "x", approved, 1, result
 		},
-		"denied with dispatch time": func(a *DetachedApproval) {
-			a.Disposition, a.CommandID, a.Decision, a.Result, a.DispatchedAt = InvocationCompleted, "x", &ToolApprovalDecision{RequestID: "r"}, result, at
+		"denied with dispatch": func(a *DetachedApproval) {
+			a.Disposition, a.CommandID, a.Decision, a.Result = InvocationCompleted, "x", &ToolApprovalDecision{RequestID: "r"}, result
+			dispatch(a)
 		},
 		"version":         func(a *DetachedApproval) { a.Version = 2 },
 		"zero revision":   func(a *DetachedApproval) { a.Revision = 0 },
@@ -942,13 +958,16 @@ func TestDetachedApprovalValidate(t *testing.T) {
 		"pending command": func(a *DetachedApproval) { a.CommandID = "x" },
 		"pending result":  func(a *DetachedApproval) { a.Result = result },
 		"dispatched without attempt": func(a *DetachedApproval) {
-			a.Disposition, a.CommandID, a.Decision, a.DispatchedAt = InvocationDispatched, "x", approved, at
+			a.Disposition, a.CommandID, a.Decision = InvocationDispatched, "x", approved
+			dispatch(a)
 		},
 		"dispatched with denial": func(a *DetachedApproval) {
-			a.Disposition, a.CommandID, a.Decision, a.Attempt, a.DispatchedAt = InvocationDispatched, "x", &ToolApprovalDecision{RequestID: "r"}, 1, at
+			a.Disposition, a.CommandID, a.Decision, a.Attempt = InvocationDispatched, "x", &ToolApprovalDecision{RequestID: "r"}, 1
+			dispatch(a)
 		},
 		"completed without result": func(a *DetachedApproval) {
-			a.Disposition, a.CommandID, a.Decision, a.Attempt, a.DispatchedAt = InvocationCompleted, "x", approved, 1, at
+			a.Disposition, a.CommandID, a.Decision, a.Attempt = InvocationCompleted, "x", approved, 1
+			dispatch(a)
 		},
 		"denied with execution": func(a *DetachedApproval) {
 			a.Disposition, a.CommandID, a.Decision, a.Result = InvocationCompleted, "x", &ToolApprovalDecision{RequestID: "r"}, result
@@ -958,7 +977,8 @@ func TestDetachedApprovalValidate(t *testing.T) {
 			a.Disposition, a.CommandID, a.Decision, a.Attempt = InvocationDispatched, "x", &ToolApprovalDecision{RequestID: "other", Approved: true}, 1
 		},
 		"mismatched result": func(a *DetachedApproval) {
-			a.Disposition, a.CommandID, a.Decision, a.Attempt, a.DispatchedAt = InvocationCompleted, "x", approved, 1, at
+			a.Disposition, a.CommandID, a.Decision, a.Attempt = InvocationCompleted, "x", approved, 1
+			dispatch(a)
 			a.Result = &ai.ToolResult{ToolCallID: "other", Name: "write", Parts: ai.TextParts("ok")}
 		},
 		"unknown disposition": func(a *DetachedApproval) { a.Disposition = "lost" },
@@ -1011,5 +1031,107 @@ func TestDetachedApprovalMarkerSurvivesSteeringCancellation(t *testing.T) {
 	both.Pending.Invocations[0].Approval = &ToolApprovalRequest{ID: "d", Input: ToolPolicyInput{Call: call("a")}}
 	if err := both.Validate(); !errors.Is(err, ErrContinuation) {
 		t.Fatal("deferred and detached approval on one call accepted", err)
+	}
+	allowed := c.Clone()
+	allowed.Pending.Invocations[0].DetachedApproval.Decision.Action = ToolAllow
+	if err := allowed.Validate(); !errors.Is(err, ErrContinuation) {
+		t.Fatal("marker without an approval-required decision accepted", err)
+	}
+}
+
+// Recovering a handed-off call whose synthetic result failed processing keeps
+// its handoff classification, so a terminal batch still completes on resume.
+func TestRecoveryKeepsDetachedHandoff(t *testing.T) {
+	recovering := func() Continuation {
+		c := continuationForTest()
+		inv := &c.Pending.Invocations[0]
+		marker := ToolApprovalRequest{ID: "r", Input: ToolPolicyInput{Call: inv.Call.Clone()}, Decision: ToolDecision{Action: ToolRequireApproval, Code: "review"}}
+		inv.DetachedApproval = &marker
+		inv.Disposition, inv.Attempt, inv.ProcessingFailed = InvocationCompleted, 0, true
+		inv.Execution = ToolExecution{Decision: marker.Decision, ApprovalID: "r", Approval: ToolDecision{Action: ToolRequireApproval, Code: approvalDetachedCode}, State: ToolNotStarted, Output: ToolOutputRejected}
+		if err := c.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := recovering()
+	inv := c.Pending.Invocations[0]
+	synthetic := &ai.ToolResult{ToolCallID: inv.Call.ID, Name: inv.Call.Name, Parts: ai.TextParts("awaiting approval")}
+	err := c.ResolveRecovery([]ToolRecoveryResolution{{InvocationID: inv.ID, Action: UseVerifiedResult, Result: synthetic, Execution: ToolExecution{State: ToolNotStarted, Output: ToolOutputAccepted}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution := c.Pending.Invocations[0].Execution
+	if !detachedHandoff(execution) || execution.ApprovalID != "r" || execution.Decision.Code != "review" || execution.Output != ToolOutputAccepted {
+		t.Fatalf("execution %+v", execution)
+	}
+	ran := recovering()
+	if err := ran.ResolveRecovery([]ToolRecoveryResolution{{InvocationID: inv.ID, Action: UseVerifiedResult, Result: synthetic, Execution: ToolExecution{State: ToolSucceeded, Output: ToolOutputAccepted}}}); !errors.Is(err, ErrContinuation) {
+		t.Fatal("a handed-off call was verified as executed", err)
+	}
+}
+
+// Policy is evaluated after the guard admits the call: a permission revoked
+// while the resolution waited for the guard still prevents the call.
+func TestResolveDetachedApprovalChecksPolicyAfterGuard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		guard := &ToolGuard{}
+		var invoked atomic.Int32
+		var revoked atomic.Bool
+		tool := schedulerTool(t, "send_email", ToolOptions{Guard: guard}, func(context.Context, ai.ToolCall) (string, error) {
+			invoked.Add(1)
+			return "sent", nil
+		})
+		store := newApprovalStore()
+		l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: store.config(t)}
+		pending := handoff(t, l, store, "send_email")
+		l.ToolPolicy = ToolPolicyFunc(func(context.Context, ToolPolicyInput) (ToolDecision, error) {
+			if revoked.Load() {
+				return ToolDecision{Action: ToolDeny, Code: "revoked"}, nil
+			}
+			return ToolDecision{Action: ToolAllow}, nil
+		})
+		release, _ := guard.tryAcquire()
+		done := make(chan error, 1)
+		go func() {
+			_, err := l.ResolveDetachedApproval(t.Context(), pending, approve(pending, "tap-1"))
+			done <- err
+		}()
+		synctest.Wait() // the resolution waits for the guard
+		revoked.Store(true)
+		release()
+		err := <-done
+		var denied *ToolDeniedError
+		if !errors.As(err, &denied) || denied.Decision.Code != "revoked" || invoked.Load() != 0 || store.commitCount() != 0 || !store.only(t).Pending() {
+			t.Fatalf("err=%v invoked=%d commits=%d", err, invoked.Load(), store.commitCount())
+		}
+	})
+}
+
+// An explicit observation run ID in the resolution's context takes precedence
+// over the record's.
+func TestResolveDetachedApprovalKeepsExplicitObservationRunID(t *testing.T) {
+	var mu sync.Mutex
+	var runIDs []string
+	tool := schedulerTool(t, "write", ToolOptions{}, func(context.Context, ai.ToolCall) (string, error) { return "ok", nil })
+	store := newApprovalStore()
+	l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: store.config(t), ObservationSink: gai.ObservationSinkFunc(func(_ context.Context, o gai.Observation) {
+		if o.Name == "loop_tool_finished" {
+			mu.Lock()
+			runIDs = append(runIDs, o.RunID)
+			mu.Unlock()
+		}
+	})}
+	pending := handoff(t, l, store, "write")
+	mu.Lock()
+	runIDs = nil // the handoff's own observation
+	mu.Unlock()
+	if _, err := l.ResolveDetachedApproval(gai.WithObservationRunID(t.Context(), "resolution-7"), pending, approve(pending, "tap-1")); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(runIDs) != 1 || runIDs[0] != "resolution-7" || pending.RunID != "run-1" {
+		t.Fatalf("run IDs %v (record %q)", runIDs, pending.RunID)
 	}
 }

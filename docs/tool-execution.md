@@ -379,23 +379,29 @@ record, err := worker.ResolveDetachedApproval(ctx, saved, agent.DetachedApproval
 
 An approval:
 
-1. Looks up the tool's current registration and evaluates `ToolPolicy` again
-   with its current traits. A denial returns a `*loop.ToolDeniedError` (matching
-   `loop.ErrToolDenied`, with the policy's `Code` and `Reason`). A tool that is
-   no longer registered returns `loop.ErrToolNotFound`. Neither changes the
-   record, so the same approval can run once the permission or account is fixed.
-   A decision that still requires approval is satisfied by this approval.
+1. Looks up the tool's current registration. A tool that is no longer
+   registered returns `loop.ErrToolNotFound`.
 2. Waits for the registration's `ToolGuard`.
-3. Commits the dispatch with `Commit`, setting `DispatchedAt`. A lost
-   compare-and-swap returns the `Commit` error before the handler runs, so
-   concurrent taps, devices or workers run a call at most once.
-4. Runs exactly the saved `ai.ToolCall` with the registration's timeout or
+3. Evaluates `ToolPolicy` again with the registration's current traits, after
+   the guard admits the call, so a permission revoked during the wait still
+   applies. A denial returns a `*loop.ToolDeniedError` (matching
+   `loop.ErrToolDenied`, with the policy's `Code` and `Reason`). Neither a
+   denial nor a missing tool changes the record, so the same approval can run
+   once the permission or account is fixed. A decision that still requires
+   approval is satisfied by this approval.
+4. Commits the dispatch with `Commit`, with a new `DispatchID` and
+   `DispatchedAt`. A lost compare-and-swap returns the `Commit` error before
+   the handler runs, so concurrent taps, devices or workers run a call at most
+   once.
+5. Runs exactly the saved `ai.ToolCall` with the registration's timeout or
    `DefaultTimeout`, `ToolResultProcessor`, media policy, and the same tool span,
-   metrics and `loop_tool_finished` observation as an in-run call. The handler
-   receives `loop.InvocationFromContext`: the originating durable invocation, or
-   for an ordinary run, `InvocationID` set to the request ID and `RunID` to the
-   run. Use `RunID + ":" + InvocationID` as an external idempotency key.
-5. Commits the outcome. The returned record holds the processed canonical
+   metrics and `loop_tool_finished` observation as an in-run call. Observations
+   use the record's `RunID` unless `ctx` already carries an observation run ID.
+   The handler receives `loop.InvocationFromContext`: the originating durable
+   invocation, or for an ordinary run, `InvocationID` set to the request ID and
+   `RunID` to the run. Use `RunID + ":" + InvocationID` as an external
+   idempotency key.
+6. Commits the outcome. The returned record holds the processed canonical
    result in `Result`.
 
 A denial (`Approved: false`) completes the record with the refusal the model
@@ -426,11 +432,15 @@ pending, keeping its attempt count, so the next resolution runs it again. The
 rules match checkpoint recovery.
 
 A `dispatched` record is not always abandoned: another resolution may still be
-running it, and recovering it then can run the call twice. Recover only once the
-resolution that dispatched it has returned or its process has stopped, for
-example when `DispatchedAt` is older than the tool's timeout plus a margin. The
-handler runs on the resolution's goroutine, so a returned resolution has no
-running handler. After a `DetachedOutcomeError`, reload the record; if it is
+running it, and recovering it then can run the call twice. Recover only once you
+have confirmed that the resolution that dispatched it returned or its process
+stopped. The handler runs on the resolution's goroutine, so a returned
+resolution has no running handler. The age of `DispatchedAt` is no such
+confirmation, because a handler can ignore its timeout. If you cannot confirm
+it, fence the original resolver first, for example with a worker lease of your
+own. `Agent.RecoverDetachedApproval` needs only `Definition.DetachedApprovals`:
+it neither calls the model nor runs the tool. After a `DetachedOutcomeError`,
+reload the record; if it is
 still the saved dispatch, apply the error's `Outcome`: `UseVerifiedResult` with
 `Outcome.Result` and `Outcome.Execution` for a completed outcome, or
 `ConfirmNotExecuted` for a pending one (the handler did not start).
@@ -440,10 +450,16 @@ Storage contract:
 - `Create` must durably save the record before returning nil, and be idempotent
   by `Request.ID`: when a record with that ID exists, keep it and return nil.
 - `Commit` saves `next` by compare-and-swap from the expected revision. On an
-  ambiguous acknowledgement, reload and compare before returning nil. A lost
-  compare-and-swap must return an error. Dispatch and outcome writes ignore
-  cancellation, so enforce your own storage timeout.
+  ambiguous acknowledgement, reload and compare before returning nil. Each
+  dispatch has its own `DispatchID`, so equal content means the same write. A
+  lost compare-and-swap must return an error. Dispatch and outcome writes
+  ignore cancellation, so enforce your own storage timeout.
 - `Create` or `ResultText` failures terminate the run before the request event.
+- Storage is the source of truth. If the run ends after `Create` returned nil
+  but before `EventToolApprovalRequested` was delivered, the record stays
+  pending without an event. A durable run creates and announces it again on
+  resume. For other runs, reconcile pending records from storage, for example
+  by `RunID`.
 
 Notes for applications:
 

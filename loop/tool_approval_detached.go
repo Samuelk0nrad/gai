@@ -34,12 +34,17 @@ func detachedHandoff(execution ToolExecution) bool {
 // synthetic result. It must be idempotent by Request.ID: when a record with
 // that ID exists, whatever its state, Create keeps it and returns nil. A
 // durable run that recovers before its tool results were saved creates the
-// same request again. An error terminates the run.
+// same request again. An error terminates the run. Storage is the source of
+// truth: if the run ends after Create returned nil but before
+// EventToolApprovalRequested was delivered, the record stays pending without
+// an event. A durable run creates and announces it again on resume; for
+// other runs, reconcile pending records from storage, for example by RunID.
 //
 // Commit saves next by compare-and-swap from the expected revision, like
 // agent.Durability.Commit. Returning nil promises that exactly next was
 // durably saved. On an ambiguous acknowledgement, reload the record and
-// compare its revision and content before returning nil. A lost
+// compare its revision and content before returning nil. Every dispatch has
+// its own DispatchID, so equal content means the same write. A lost
 // compare-and-swap must return an error: that is how concurrent resolutions
 // run a call at most once. Dispatch and outcome writes during a resolution use
 // a context that keeps values but ignores cancellation, so Commit must enforce
@@ -88,7 +93,11 @@ type DetachedApproval struct {
 	Decision  *ToolApprovalDecision `json:"decision,omitempty"`
 	// Attempt counts physical dispatches, including explicitly recovered replays.
 	Attempt int `json:"attempt,omitempty"`
-	// DispatchedAt is when the latest dispatch was saved, in UTC. A
+	// DispatchID is unique to the latest dispatch, so no two dispatch writes
+	// are equal: a Commit that reloads the record after an ambiguous
+	// acknowledgement can tell its own write from a concurrent one.
+	DispatchID string `json:"dispatch_id,omitempty"`
+	// DispatchedAt is when the latest dispatch was attempted, in UTC. A
 	// dispatched record may belong to a resolution that is still running.
 	DispatchedAt     time.Time      `json:"dispatched_at,omitzero"`
 	Execution        ToolExecution  `json:"execution"`
@@ -152,21 +161,21 @@ func (a DetachedApproval) Validate() error {
 	}
 	switch a.Disposition {
 	case InvocationPlanned:
-		if a.CommandID != "" || a.Decision != nil || a.Result != nil || a.ProcessingFailed || !a.DispatchedAt.IsZero() {
+		if a.CommandID != "" || a.Decision != nil || a.Result != nil || a.ProcessingFailed || a.hasDispatch() {
 			return invalid("pending record has a resolution")
 		}
 	case InvocationDispatched:
-		if !resolved || !a.Decision.Approved || a.Attempt < 1 || a.DispatchedAt.IsZero() || a.Result != nil || a.ProcessingFailed {
+		if !resolved || !a.Decision.Approved || a.Attempt < 1 || !a.dispatched() || a.Result != nil || a.ProcessingFailed {
 			return invalid("dispatched record needs an approval and no result")
 		}
 	case InvocationCompleted:
 		if !resolved || (a.Result == nil) != a.ProcessingFailed {
 			return invalid("completed record needs a resolution and exactly one of result or processing failure")
 		}
-		if !a.Decision.Approved && (a.Result == nil || a.Execution.State != ToolNotStarted || !a.DispatchedAt.IsZero()) {
+		if !a.Decision.Approved && (a.Result == nil || a.Execution.State != ToolNotStarted || a.hasDispatch()) {
 			return invalid("denied record needs a refusal and no execution")
 		}
-		if a.Decision.Approved && (a.Attempt < 1 || a.DispatchedAt.IsZero()) {
+		if a.Decision.Approved && (a.Attempt < 1 || !a.dispatched()) {
 			return invalid("executed record needs a dispatch attempt")
 		}
 	default:
@@ -181,6 +190,16 @@ func (a DetachedApproval) Validate() error {
 		}
 	}
 	return nil
+}
+
+// dispatched reports whether the record has a complete dispatch identity.
+func (a DetachedApproval) dispatched() bool {
+	return a.DispatchID != "" && !a.DispatchedAt.IsZero()
+}
+
+// hasDispatch reports whether any part of a dispatch identity is present.
+func (a DetachedApproval) hasDispatch() bool {
+	return a.DispatchID != "" || !a.DispatchedAt.IsZero()
 }
 
 // AwaitingApprovalText is the default synthetic result of a detached approval:
@@ -366,23 +385,26 @@ type DetachedApprovalResolution struct {
 // application reloads the record before retrying.
 //
 // A denial completes the record with the refusal as its result. An approval:
-//  1. Looks up the call's current registration among all of Loop.Tools and
-//     evaluates ToolPolicy again with its current traits. A denial returns a
-//     *ToolDeniedError and a missing tool ErrToolNotFound; neither changes the
-//     record, so a later resolution can run the call once that is fixed. An
-//     approval-required decision is satisfied by this approval.
+//  1. Looks up the call's current registration among all of Loop.Tools. A
+//     missing tool returns ErrToolNotFound.
 //  2. Waits for the registration's ToolGuard, honoring ctx.
-//  3. Commits the dispatch, setting DispatchedAt, with a context that ignores
-//     cancellation. A lost compare-and-swap returns the Commit error before
-//     the handler runs, so concurrent resolutions run a call at most once.
-//  4. Runs exactly the saved call with the registration's timeout or
+//  3. Evaluates ToolPolicy again with the registration's current traits. A
+//     denial returns a *ToolDeniedError. Neither a denial nor a missing tool
+//     changes the record, so a later resolution can run the call once that
+//     is fixed. An approval-required decision is satisfied by this approval.
+//  4. Commits the dispatch, with a new DispatchID and DispatchedAt, using a
+//     context that ignores cancellation. A lost compare-and-swap returns the
+//     Commit error before the handler runs, so concurrent resolutions run a
+//     call at most once.
+//  5. Runs exactly the saved call with the registration's timeout or
 //     ToolExecution.DefaultTimeout, Loop.ToolResultProcessor, Loop.Media and
-//     the tool span, metrics and observations of an in-run call. The handler
-//     receives InvocationFromContext with the originating invocation, or, for
-//     a non-durable run, InvocationID set to the request ID and RunID to the
-//     record's run. Use RunID + ":" + InvocationID as an external idempotency
-//     key.
-//  5. Commits the outcome with a context that ignores cancellation.
+//     the tool span, metrics and observations of an in-run call. Observations
+//     use the record's RunID unless ctx carries an observation run ID. The
+//     handler receives InvocationFromContext with the originating invocation,
+//     or, for a non-durable run, InvocationID set to the request ID and RunID
+//     to the record's run. Use RunID + ":" + InvocationID as an external
+//     idempotency key.
+//  6. Commits the outcome with a context that ignores cancellation.
 //
 // If ctx ends before the handler starts, the dispatch is reverted to pending.
 // If the handler stops because ctx ended, the record stays dispatched and
@@ -394,10 +416,12 @@ type DetachedApprovalResolution struct {
 // Redelivering a command whose record is dispatched or failed processing
 // returns an error matching ErrRecoveryRequired; any other command or decision
 // returns ErrDetachedApprovalConflict. A dispatched record may belong to a
-// resolution that is still running: recover it only once that resolution has
-// returned or its process has stopped, for example when DispatchedAt is older
-// than the tool's timeout plus a margin. The handler runs on the resolution's
-// goroutine, so a returned resolution has no running handler.
+// resolution that is still running. Recover it only once you have confirmed
+// that the resolution returned or its process stopped. The handler runs on
+// the resolution's goroutine, so a returned resolution has no running handler.
+// The age of DispatchedAt is not such a confirmation: a handler can ignore its
+// timeout. Without confirmation, fence the original resolver first, for
+// example with a worker lease of your own.
 //
 // The method reads Loop configuration only, so concurrent resolutions may
 // share a Loop. ToolOptions.Serial and ToolExecution.MaxConcurrent apply within
@@ -508,15 +532,8 @@ func (l *Loop) runDetached(ctx context.Context, store *DetachedApprovals, approv
 	if err != nil {
 		return approval, err
 	}
-	input := ToolPolicyInput{Call: call, Traits: options.Traits}
-	decision := ToolDecision{Action: ToolAllow}
-	if l.ToolPolicy != nil {
-		if decision, err = evaluateToolPolicy(ctx, l.ToolPolicy, input); err != nil {
-			return approval, err
-		}
-	}
-	if decision.Action == ToolDeny {
-		return approval, &ToolDeniedError{Decision: decision}
+	if _, ok := gai.ObservationRunIDFromContext(ctx); !ok && approval.RunID != "" {
+		ctx = gai.WithObservationRunID(ctx, approval.RunID)
 	}
 	release, err := acquireToolGuard(ctx, options.Guard)
 	if err != nil {
@@ -528,6 +545,18 @@ func (l *Loop) runDetached(ctx context.Context, store *DetachedApprovals, approv
 			release()
 		}
 	}()
+	// Policy is evaluated once the guard admits the call, so a permission
+	// revoked while the resolution waited still applies.
+	input := ToolPolicyInput{Call: call, Traits: options.Traits}
+	decision := ToolDecision{Action: ToolAllow}
+	if l.ToolPolicy != nil {
+		if decision, err = evaluateToolPolicy(ctx, l.ToolPolicy, input); err != nil {
+			return approval, err
+		}
+	}
+	if decision.Action == ToolDeny {
+		return approval, &ToolDeniedError{Decision: decision}
+	}
 	dispatched := approval.Clone()
 	approvedBy := resolution.Decision
 	dispatched.Disposition = InvocationDispatched
@@ -538,6 +567,7 @@ func (l *Loop) runDetached(ctx context.Context, store *DetachedApprovals, approv
 	if err := ctx.Err(); err != nil {
 		return approval, err
 	}
+	dispatched.DispatchID = newIdentity()
 	dispatched.DispatchedAt = time.Now().UTC()
 	// The dispatch ignores cancellation. Without an owner fence, a write that
 	// landed unseen could not be safely reverted: reverting by revision alone
@@ -726,6 +756,7 @@ func (l *Loop) RecoverDetachedApproval(ctx context.Context, approval DetachedApp
 		next.Disposition = InvocationPlanned
 		next.CommandID = ""
 		next.Decision = nil
+		next.DispatchID = ""
 		next.DispatchedAt = time.Time{}
 		next.Result = nil
 		next.ProcessingFailed = false
