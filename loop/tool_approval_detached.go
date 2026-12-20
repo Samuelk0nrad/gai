@@ -46,7 +46,10 @@ func detachedHandoff(execution ToolExecution) bool {
 // compare its revision and content before returning nil. Every dispatch has
 // its own DispatchID, so equal content means the same write. A lost
 // compare-and-swap must return an error: that is how concurrent resolutions
-// run a call at most once. Dispatch and outcome writes during a resolution use
+// run a call at most once. Never reuse a revision for a request ID: do not
+// delete a record and let Create save it again at revision 1, because a write
+// that expects an old revision could then succeed. Dispatch and outcome
+// writes during a resolution use
 // a context that keeps values but ignores cancellation, so Commit must enforce
 // its own storage timeout. Commit and Create must not modify their argument.
 //
@@ -382,7 +385,8 @@ type DetachedApprovalResolution struct {
 // ResolveDetachedApproval applies a decision to a detached approval without a
 // model request. It returns the record as of the last commit storage
 // acknowledged; when a commit fails, the write may still have landed, so the
-// application reloads the record before retrying.
+// application reloads the record before retrying. Observations and result
+// processing use the record's RunID unless ctx carries an observation run ID.
 //
 // A denial completes the record with the refusal as its result. An approval:
 //  1. Looks up the call's current registration among all of Loop.Tools. A
@@ -398,8 +402,7 @@ type DetachedApprovalResolution struct {
 //     call at most once.
 //  5. Runs exactly the saved call with the registration's timeout or
 //     ToolExecution.DefaultTimeout, Loop.ToolResultProcessor, Loop.Media and
-//     the tool span, metrics and observations of an in-run call. Observations
-//     use the record's RunID unless ctx carries an observation run ID. The
+//     the tool span, metrics and observations of an in-run call. The
 //     handler receives InvocationFromContext with the originating invocation,
 //     or, for a non-durable run, InvocationID set to the request ID and RunID
 //     to the record's run. Use RunID + ":" + InvocationID as an external
@@ -450,6 +453,9 @@ func (l *Loop) ResolveDetachedApproval(ctx context.Context, approval DetachedApp
 	}
 	if err := ctx.Err(); err != nil {
 		return approval, err
+	}
+	if _, ok := gai.ObservationRunIDFromContext(ctx); !ok && approval.RunID != "" {
+		ctx = gai.WithObservationRunID(ctx, approval.RunID)
 	}
 	processor := l.resultProcessorFor(ai.NewMediaAdapter(l.Model, l.Media))
 	if !resolution.Decision.Approved {
@@ -531,9 +537,6 @@ func (l *Loop) runDetached(ctx context.Context, store *DetachedApprovals, approv
 	tool, options, err := l.detachedRegistration(call.Name)
 	if err != nil {
 		return approval, err
-	}
-	if _, ok := gai.ObservationRunIDFromContext(ctx); !ok && approval.RunID != "" {
-		ctx = gai.WithObservationRunID(ctx, approval.RunID)
 	}
 	release, err := acquireToolGuard(ctx, options.Guard)
 	if err != nil {
@@ -627,12 +630,17 @@ func (l *Loop) runDetached(ctx context.Context, store *DetachedApprovals, approv
 }
 
 // DetachedOutcomeError reports an outcome of ResolveDetachedApproval that was
-// known after the dispatch was saved but could not be saved itself. The stored
-// record may still be dispatched: reload it, and if it is, apply Outcome with
-// RecoverDetachedApproval. Use UseVerifiedResult with Outcome.Result and
-// Outcome.Execution when Outcome is completed with a result. Use
-// ConfirmNotExecuted when Outcome is pending, which means the handler did not
-// start. When Outcome.ProcessingFailed, the result is unknown.
+// known after the dispatch was saved but could not be saved itself. Outcome is
+// a valid record: completed, or pending when the handler never started.
+//
+// Save it as is with DetachedApprovals.Commit(ctx, Outcome.Revision-1,
+// Outcome). The compare-and-swap expects the revision of the dispatch that
+// produced Outcome, so it fails once the record has changed, for example when
+// it was recovered and dispatched again. Do not apply Outcome to a reloaded
+// record: it would pair this dispatch's result with a later one. When the
+// commit fails, reload the record. If it is still at Outcome.Revision-1,
+// retry. Otherwise stop: either the first write landed, or the record has
+// moved on and Outcome no longer applies.
 type DetachedOutcomeError struct {
 	// Outcome is the record that was not saved.
 	Outcome DetachedApproval
@@ -663,7 +671,7 @@ func runDetachedTool(ctx context.Context, input ToolPolicyInput, tool Tool, proc
 func commitDetached(ctx context.Context, store *DetachedApprovals, current, next DetachedApproval) (saved DetachedApproval, err error) {
 	defer func() {
 		if recover() != nil {
-			saved, err = DetachedApproval{}, ErrToolPanic
+			saved, err = DetachedApproval{}, fmt.Errorf("%w: %w", ErrCheckpointCommit, ErrToolPanic)
 		}
 	}()
 	next = next.Clone()

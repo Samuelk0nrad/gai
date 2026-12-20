@@ -13,8 +13,18 @@ import (
 	"github.com/Samuelk0nrad/gai/modelinput"
 )
 
-// ContinuationVersion identifies the loop's semantic snapshot schema.
+// ContinuationVersion identifies the loop's semantic snapshot schema. A
+// continuation that holds a detached approval handoff is saved as version 2,
+// which library versions without detached approvals reject instead of
+// dropping the handoff and running the call themselves. Validation accepts
+// both versions.
 const ContinuationVersion = 1
+
+// continuationVersionDetached is the version of a continuation that has held
+// a detached approval handoff. The version never goes back down, so a
+// handoff that steering replaced may leave a version 2 continuation without
+// one.
+const continuationVersionDetached = 2
 
 // ContinuationPhase identifies the next operation after restoring loop state.
 type ContinuationPhase string
@@ -248,7 +258,7 @@ func (c Continuation) Validate() error {
 // validated earlier and never change, so only their identities are checked
 // again. checkPrompt is false once the frozen prompt has been validated.
 func (c Continuation) validate(trusted int, checkPrompt bool) error {
-	if c.Version != ContinuationVersion || c.NextIteration < 1 || c.NextAttempt < 1 || c.RetryCount < 0 || c.Elapsed < 0 {
+	if (c.Version != ContinuationVersion && c.Version != continuationVersionDetached) || c.NextIteration < 1 || c.NextAttempt < 1 || c.RetryCount < 0 || c.Elapsed < 0 {
 		return ErrContinuation
 	}
 	switch c.Phase {
@@ -276,20 +286,37 @@ func (c Continuation) validate(trusted int, checkPrompt bool) error {
 		return ErrContinuation
 	}
 	ids := map[string]bool{}
+	detached := c.Version == continuationVersionDetached
 	for i, g := range c.Generations {
-		if err := g.validate(ids, i >= trusted); err != nil {
+		if err := g.validate(ids, i >= trusted, detached); err != nil {
 			return err
 		}
 	}
 	if c.Pending != nil {
-		return c.Pending.validate(ids, true)
+		return c.Pending.validate(ids, true, detached)
 	}
 	return nil
 }
 
+// raiseVersion marks a continuation whose pending calls hold a detached
+// approval handoff. Handoffs are added only to Pending and saved before the
+// generation is archived, so earlier generations were covered then.
+func (c *Continuation) raiseVersion() {
+	if c.Version != ContinuationVersion || c.Pending == nil {
+		return
+	}
+	for _, inv := range c.Pending.Invocations {
+		if inv.DetachedApproval != nil {
+			c.Version = continuationVersionDetached
+			return
+		}
+	}
+}
+
 // validate checks one generation and records its identities in ids. Without
-// deep, only identity uniqueness is checked.
-func (g Generation) validate(ids map[string]bool, deep bool) error {
+// deep, only identity uniqueness is checked. detached permits detached
+// approval handoffs.
+func (g Generation) validate(ids map[string]bool, deep, detached bool) error {
 	if g.ID == "" || ids[g.ID] || g.Iteration < 0 || g.Attempt < 0 || g.InputMessages < 0 || g.InputMessages > len(g.Messages) {
 		return ErrContinuation
 	}
@@ -350,7 +377,7 @@ func (g Generation) validate(ids map[string]bool, deep bool) error {
 		if inv.ApprovalDecision != nil && (inv.Approval == nil || inv.ApprovalDecision.RequestID != inv.Approval.ID) {
 			return ErrContinuation
 		}
-		if marker := inv.DetachedApproval; marker != nil && (inv.Approval != nil || marker.ID == "" || marker.Decision.Action != ToolRequireApproval || !sameJSON(marker.Input.Call, inv.Call) || marker.Preview.validate() != nil) {
+		if marker := inv.DetachedApproval; marker != nil && (!detached || inv.Approval != nil || marker.ID == "" || marker.Decision.Action != ToolRequireApproval || !sameJSON(marker.Input.Call, inv.Call) || marker.Preview.validate() != nil) {
 			return ErrContinuation
 		}
 		if inv.Approval != nil && inv.Approval.Preview.validate() != nil {
@@ -694,6 +721,7 @@ func (d *durableLoop) commitWithContexts(storageCtx, eventCtx context.Context) e
 		return d.failed
 	}
 	d.state.Elapsed = d.baseElapsed + time.Since(d.started)
+	d.state.raiseVersion()
 	if err := d.state.validate(d.validated, !d.promptValidated); err != nil {
 		return err
 	}

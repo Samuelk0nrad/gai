@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -680,6 +681,26 @@ func TestResolveDetachedApprovalDenial(t *testing.T) {
 	}
 }
 
+// A denial's result processing sees the record's run, as an approval's does.
+func TestResolveDetachedApprovalDenialUsesRecordRunID(t *testing.T) {
+	tool := schedulerTool(t, "write", ToolOptions{}, func(context.Context, ai.ToolCall) (string, error) { return "", nil })
+	store := newApprovalStore()
+	l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: store.config(t)}
+	pending := handoff(t, l, store, "write")
+	var runID string
+	l.ToolResultProcessor = ToolResultProcessorFunc(func(ctx context.Context, _ ToolPolicyInput, r ToolResult) (ToolResult, error) {
+		runID, _ = gai.ObservationRunIDFromContext(ctx)
+		return r, nil
+	})
+	deny := DetachedApprovalResolution{CommandID: "dismiss", Decision: ToolApprovalDecision{RequestID: pending.Request.ID}}
+	if _, err := l.ResolveDetachedApproval(t.Context(), pending, deny); err != nil {
+		t.Fatal(err)
+	}
+	if runID == "" || runID != pending.RunID {
+		t.Fatalf("processor saw run %q, record has %q", runID, pending.RunID)
+	}
+}
+
 // Outcomes the resolution cannot know stay visible: an interrupted handler
 // keeps the dispatch until the application recovers it, a dispatch whose
 // handler never started is reverted, and a processing failure needs recovery.
@@ -865,16 +886,149 @@ func TestResolveDetachedApprovalUncertainOutcomes(t *testing.T) {
 		if saved.Disposition != InvocationDispatched {
 			t.Fatalf("saved %+v", saved)
 		}
+		// The documented recipe: save the outcome as is, expecting the
+		// dispatch's revision.
 		config.Commit = commit
-		done, err := l.RecoverDetachedApproval(t.Context(), saved, ToolRecoveryResolution{InvocationID: pending.Request.ID, Action: UseVerifiedResult, Result: outcome.Result, Execution: outcome.Execution})
-		if err != nil || done.Disposition != InvocationCompleted || done.Result.Text() != "sent" || !done.DispatchedAt.Equal(got.DispatchedAt) || invoked.Load() != 1 {
-			t.Fatalf("err=%v %+v", err, done)
+		if err := commit(t.Context(), outcome.Revision-1, outcome); err != nil {
+			t.Fatal(err)
+		}
+		done := store.only(t)
+		if done.Disposition != InvocationCompleted || done.Result.Text() != "sent" || done.DispatchID != got.DispatchID || invoked.Load() != 1 {
+			t.Fatalf("saved outcome %+v", done)
+		}
+		again, err := l.ResolveDetachedApproval(t.Context(), done, approve(pending, "tap-1"))
+		if err != nil || again.Revision != done.Revision || invoked.Load() != 1 {
+			t.Fatalf("redelivery: err=%v %+v", err, again)
+		}
+	})
+	t.Run("outcome write lands unacknowledged", func(t *testing.T) {
+		tool := schedulerTool(t, "write", ToolOptions{}, func(context.Context, ai.ToolCall) (string, error) { return "sent", nil })
+		store := newApprovalStore()
+		config := store.config(t)
+		l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: config}
+		pending := handoff(t, l, store, "write")
+		commit := config.Commit
+		config.Commit = func(ctx context.Context, expected uint64, next DetachedApproval) error {
+			if err := commit(ctx, expected, next); err != nil || next.Disposition != InvocationCompleted {
+				return err
+			}
+			return errors.New("acknowledgement lost")
+		}
+		_, err := l.ResolveDetachedApproval(t.Context(), pending, approve(pending, "tap-1"))
+		var unsaved *DetachedOutcomeError
+		if !errors.As(err, &unsaved) {
+			t.Fatal(err)
+		}
+		// The retry loses the compare-and-swap; the reload shows the record
+		// moved past the dispatch, so the application stops.
+		config.Commit = commit
+		if err := commit(t.Context(), unsaved.Outcome.Revision-1, unsaved.Outcome); !errors.Is(err, errStaleApproval) {
+			t.Fatal(err)
+		}
+		if saved := store.only(t); saved.Revision != unsaved.Outcome.Revision || saved.DispatchID != unsaved.Outcome.DispatchID || saved.Result.Text() != "sent" {
+			t.Fatalf("saved %+v", saved)
+		}
+	})
+	t.Run("outcome of a replaced dispatch", func(t *testing.T) {
+		// An unsaved outcome must not complete a later dispatch of the same
+		// request.
+		var invoked atomic.Int32
+		var cancelSecond context.CancelFunc
+		tool := schedulerTool(t, "write", ToolOptions{}, func(ctx context.Context, _ ai.ToolCall) (string, error) {
+			if invoked.Add(1) == 2 {
+				cancelSecond()
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+			return "first", nil
+		})
+		store := newApprovalStore()
+		config := store.config(t)
+		l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: config}
+		pending := handoff(t, l, store, "write")
+		commit := config.Commit
+		config.Commit = func(ctx context.Context, expected uint64, next DetachedApproval) error {
+			if next.Disposition == InvocationCompleted {
+				return errors.New("storage offline")
+			}
+			return commit(ctx, expected, next)
+		}
+		first, err := l.ResolveDetachedApproval(t.Context(), pending, approve(pending, "tap-1"))
+		var unsaved *DetachedOutcomeError
+		if !errors.As(err, &unsaved) {
+			t.Fatal(err)
+		}
+		// Another worker reopens the record and a later resolution leaves its
+		// own dispatch uncertain.
+		reopened, err := l.RecoverDetachedApproval(t.Context(), first, ToolRecoveryResolution{InvocationID: pending.Request.ID, Action: ReplayInvocation, SafeReplay: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancelSecond = cancel
+		second, err := l.ResolveDetachedApproval(ctx, reopened, approve(pending, "tap-2"))
+		if !errors.Is(err, context.Canceled) || second.Disposition != InvocationDispatched || second.DispatchID == first.DispatchID {
+			t.Fatalf("err=%v %+v", err, second)
+		}
+		config.Commit = commit
+		if err := commit(t.Context(), unsaved.Outcome.Revision-1, unsaved.Outcome); !errors.Is(err, errStaleApproval) {
+			t.Fatal("the first dispatch's outcome completed a later dispatch", err)
+		}
+		if saved := store.only(t); saved.Revision != second.Revision || saved.Disposition != InvocationDispatched || saved.DispatchID != second.DispatchID {
+			t.Fatalf("saved %+v", saved)
+		}
+	})
+	t.Run("processing failure outcome", func(t *testing.T) {
+		tool := schedulerTool(t, "write", ToolOptions{}, func(context.Context, ai.ToolCall) (string, error) { return "raw", nil })
+		store := newApprovalStore()
+		config := store.config(t)
+		l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: config}
+		pending := handoff(t, l, store, "write")
+		l.ToolResultProcessor = failingProcessor{}
+		commit := config.Commit
+		config.Commit = func(ctx context.Context, expected uint64, next DetachedApproval) error {
+			if next.Disposition == InvocationCompleted {
+				return errors.New("storage offline")
+			}
+			return commit(ctx, expected, next)
+		}
+		_, err := l.ResolveDetachedApproval(t.Context(), pending, approve(pending, "tap-1"))
+		var unsaved *DetachedOutcomeError
+		if !errors.As(err, &unsaved) || !errors.Is(err, ErrToolResultProcess) || !unsaved.Outcome.ProcessingFailed {
+			t.Fatal(err)
+		}
+		config.Commit = commit
+		if err := commit(t.Context(), unsaved.Outcome.Revision-1, unsaved.Outcome); err != nil {
+			t.Fatal(err)
+		}
+		// The saved outcome records that the handler ran.
+		if _, err := l.RecoverDetachedApproval(t.Context(), store.only(t), ToolRecoveryResolution{InvocationID: pending.Request.ID, Action: ConfirmNotExecuted}); !errors.Is(err, ErrDetachedApproval) {
+			t.Fatal("confirmed a handler that ran as not executed", err)
+		}
+	})
+	t.Run("invalid processed media", func(t *testing.T) {
+		// Processed media is validated before the outcome is built, so every
+		// outcome is a record that can be saved.
+		tool := schedulerTool(t, "write", ToolOptions{}, func(context.Context, ai.ToolCall) (string, error) { return "raw", nil })
+		store := newApprovalStore()
+		l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: store.config(t)}
+		pending := handoff(t, l, store, "write")
+		l.ToolResultProcessor = ToolResultProcessorFunc(func(context.Context, ToolPolicyInput, ToolResult) (ToolResult, error) {
+			return ToolResult{Media: []ai.MediaPart{{}}}, nil
+		})
+		got, err := l.ResolveDetachedApproval(t.Context(), pending, approve(pending, "tap-1"))
+		if !errors.Is(err, ErrToolResultProcess) || got.Disposition != InvocationCompleted || !got.ProcessingFailed || got.Result != nil || got.Execution.State != ToolSucceeded {
+			t.Fatalf("err=%v %+v", err, got)
+		}
+		if saved := store.only(t); saved.Revision != got.Revision {
+			t.Fatalf("saved %+v", saved)
 		}
 	})
 	t.Run("revert commit fails", func(t *testing.T) {
+		var invoked atomic.Int32
 		tool := schedulerTool(t, "write", ToolOptions{}, func(context.Context, ai.ToolCall) (string, error) {
-			t.Error("handler started after cancellation")
-			return "", nil
+			invoked.Add(1)
+			return "sent", nil
 		})
 		store := newApprovalStore()
 		config := store.config(t)
@@ -898,13 +1052,21 @@ func TestResolveDetachedApprovalUncertainOutcomes(t *testing.T) {
 		if !errors.As(err, &unsaved) || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrCheckpointCommit) || got.Disposition != InvocationDispatched {
 			t.Fatalf("err=%v %+v", err, got)
 		}
-		if !unsaved.Outcome.Pending() || unsaved.Outcome.Revision != got.Revision+1 {
+		if !unsaved.Outcome.Pending() || unsaved.Outcome.Revision != got.Revision+1 || invoked.Load() != 0 {
 			t.Fatalf("outcome %+v", unsaved.Outcome)
 		}
 		config.Commit = commit
-		recovered, err := l.RecoverDetachedApproval(t.Context(), store.only(t), ToolRecoveryResolution{InvocationID: pending.Request.ID, Action: ConfirmNotExecuted})
-		if err != nil || !recovered.Pending() {
-			t.Fatalf("err=%v %+v", err, recovered)
+		if err := commit(t.Context(), unsaved.Outcome.Revision-1, unsaved.Outcome); err != nil {
+			t.Fatal(err)
+		}
+		reverted := store.only(t)
+		if !reverted.Pending() {
+			t.Fatalf("saved %+v", reverted)
+		}
+		store.afterCommit = nil
+		done, err := l.ResolveDetachedApproval(t.Context(), reverted, approve(pending, "tap-2"))
+		if err != nil || done.Result.Text() != "sent" || invoked.Load() != 1 {
+			t.Fatalf("err=%v invoked=%d %+v", err, invoked.Load(), done)
 		}
 	})
 }
@@ -999,6 +1161,7 @@ func TestDetachedApprovalValidate(t *testing.T) {
 // its call.
 func TestDetachedApprovalMarkerSurvivesSteeringCancellation(t *testing.T) {
 	c := continuationForTest()
+	c.Version = continuationVersionDetached
 	c.Phase = PhaseTools
 	call := func(id string) ai.ToolCall {
 		return ai.ToolCall{Type: "function", ID: id, Name: "write", Args: json.RawMessage(`{}`)}
@@ -1039,11 +1202,113 @@ func TestDetachedApprovalMarkerSurvivesSteeringCancellation(t *testing.T) {
 	}
 }
 
+// Library versions without detached approvals accept only version 1, so a
+// handoff requires version 2. The version never goes down: steering may
+// replace the handoff in the commit that added it.
+func TestContinuationVersionGuardsDetachedHandoff(t *testing.T) {
+	marked := func() Continuation {
+		c := continuationForTest()
+		c.Version = continuationVersionDetached
+		inv := &c.Pending.Invocations[0]
+		inv.Disposition, inv.Attempt, inv.Execution = InvocationPlanned, 0, ToolExecution{State: ToolNotStarted}
+		inv.DetachedApproval = &ToolApprovalRequest{ID: "r", Input: ToolPolicyInput{Call: inv.Call.Clone()}, Decision: ToolDecision{Action: ToolRequireApproval}}
+		return c
+	}
+	if err := marked().Validate(); err != nil {
+		t.Fatal(err)
+	}
+	pendingV1 := marked()
+	pendingV1.Version = ContinuationVersion
+	if err := pendingV1.Validate(); !errors.Is(err, ErrContinuation) {
+		t.Fatal("pending handoff at version 1 accepted", err)
+	}
+	// A completed handoff archived in Generations needs version 2 too.
+	archived := marked()
+	inv := &archived.Pending.Invocations[0]
+	inv.Disposition, inv.Result = InvocationCompleted, &ai.ToolResult{ToolCallID: inv.Call.ID, Name: inv.Call.Name, Parts: ai.TextParts("awaiting approval")}
+	archived.Generations = append(archived.Generations, *archived.Pending)
+	archived.Pending, archived.Phase = nil, PhaseReady
+	if err := archived.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	archived.Version = ContinuationVersion
+	if err := archived.Validate(); !errors.Is(err, ErrContinuation) {
+		t.Fatal("archived handoff at version 1 accepted", err)
+	}
+	replaced := continuationForTest()
+	replaced.Version = continuationVersionDetached
+	if err := replaced.Validate(); err != nil {
+		t.Fatal("version 2 without a handoff rejected", err)
+	}
+	for _, version := range []int{0, 3} {
+		c := continuationForTest()
+		c.Version = version
+		if err := c.Validate(); !errors.Is(err, ErrContinuation) {
+			t.Fatalf("version %d accepted: %v", version, err)
+		}
+	}
+}
+
+// A durable run saves version 2 from the commit that adds a handoff on, and a
+// run without one stays at version 1.
+func TestDetachedHandoffRaisesContinuationVersion(t *testing.T) {
+	run := func(t *testing.T, policy ToolPolicy) (versions []int, marked []bool) {
+		tool := schedulerTool(t, "write", ToolOptions{}, func(context.Context, ai.ToolCall) (string, error) { return "ok", nil })
+		model := &turnModel{turns: [][]ai.Token{callTurn("write", `{}`), textTurn("done")}}
+		l := New(model, []Tool{tool}, approvalBuilder(), nil)
+		l.ToolPolicy = policy
+		l.DetachedApprovals = newApprovalStore().config(t)
+		l.Continuation = &ContinuationControl{RunID: "run", ExecutionID: "execution", StageID: "primary", Commit: func(_ context.Context, c Continuation) error {
+			if err := c.Validate(); err != nil {
+				t.Errorf("commit %d: %v", len(versions), err)
+			}
+			handoff := false
+			if c.Pending != nil {
+				for _, inv := range c.Pending.Invocations {
+					handoff = handoff || inv.DetachedApproval != nil
+				}
+			}
+			versions = append(versions, c.Version)
+			marked = append(marked, handoff)
+			return nil
+		}}
+		var last Event
+		for event := range l.Run(t.Context()) {
+			last = event
+		}
+		if last.Type != EventDone {
+			t.Fatal(last.Type, last.Err)
+		}
+		return versions, marked
+	}
+	t.Run("handoff", func(t *testing.T) {
+		versions, marked := run(t, approvalRequired("review"))
+		first := slices.Index(marked, true)
+		if first < 1 {
+			t.Fatalf("no handoff commit after the first: %v", marked)
+		}
+		for i, version := range versions {
+			if want := map[bool]int{true: continuationVersionDetached, false: ContinuationVersion}[i >= first]; version != want {
+				t.Fatalf("commit %d has version %d, want %d (versions %v)", i, version, want, versions)
+			}
+		}
+	})
+	t.Run("no handoff", func(t *testing.T) {
+		versions, marked := run(t, ToolPolicyFunc(func(context.Context, ToolPolicyInput) (ToolDecision, error) {
+			return ToolDecision{Action: ToolAllow}, nil
+		}))
+		if slices.Contains(marked, true) || slices.ContainsFunc(versions, func(v int) bool { return v != ContinuationVersion }) {
+			t.Fatalf("versions %v", versions)
+		}
+	})
+}
+
 // Recovering a handed-off call whose synthetic result failed processing keeps
 // its handoff classification, so a terminal batch still completes on resume.
 func TestRecoveryKeepsDetachedHandoff(t *testing.T) {
 	recovering := func() Continuation {
 		c := continuationForTest()
+		c.Version = continuationVersionDetached
 		inv := &c.Pending.Invocations[0]
 		marker := ToolApprovalRequest{ID: "r", Input: ToolPolicyInput{Call: inv.Call.Clone()}, Decision: ToolDecision{Action: ToolRequireApproval, Code: "review"}}
 		inv.DetachedApproval = &marker

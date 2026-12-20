@@ -377,7 +377,8 @@ record, err := worker.ResolveDetachedApproval(ctx, saved, agent.DetachedApproval
 })
 ```
 
-An approval:
+Observations and result processing, for a denial too, use the record's `RunID`
+unless `ctx` already carries an observation run ID. An approval:
 
 1. Looks up the tool's current registration. A tool that is no longer
    registered returns `loop.ErrToolNotFound`.
@@ -395,8 +396,7 @@ An approval:
    once.
 5. Runs exactly the saved `ai.ToolCall` with the registration's timeout or
    `DefaultTimeout`, `ToolResultProcessor`, media policy, and the same tool span,
-   metrics and `loop_tool_finished` observation as an in-run call. Observations
-   use the record's `RunID` unless `ctx` already carries an observation run ID.
+   metrics and `loop_tool_finished` observation as an in-run call.
    The handler receives `loop.InvocationFromContext`: the originating durable
    invocation, or for an ordinary run, `InvocationID` set to the request ID and
    `RunID` to the run. Use `RunID + ":" + InvocationID` as an external
@@ -439,11 +439,17 @@ resolution has no running handler. The age of `DispatchedAt` is no such
 confirmation, because a handler can ignore its timeout. If you cannot confirm
 it, fence the original resolver first, for example with a worker lease of your
 own. `Agent.RecoverDetachedApproval` needs only `Definition.DetachedApprovals`:
-it neither calls the model nor runs the tool. After a `DetachedOutcomeError`,
-reload the record; if it is
-still the saved dispatch, apply the error's `Outcome`: `UseVerifiedResult` with
-`Outcome.Result` and `Outcome.Execution` for a completed outcome, or
-`ConfirmNotExecuted` for a pending one (the handler did not start).
+it neither calls the model nor runs the tool.
+
+After a `DetachedOutcomeError`, save its `Outcome` as is:
+`Commit(ctx, Outcome.Revision-1, Outcome)`. The compare-and-swap expects the
+revision of the dispatch that produced the outcome, so it fails once the record
+has changed, for example after a recovery and a new dispatch. Do not apply
+`Outcome` to a reloaded record with `RecoverDetachedApproval`: that could pair
+this dispatch's result with a later dispatch. If the commit fails, reload the
+record. If it is still at `Outcome.Revision-1`, retry. Otherwise stop: either
+the first write landed, or the record moved on and the outcome no longer
+applies.
 
 Storage contract:
 
@@ -454,6 +460,9 @@ Storage contract:
   dispatch has its own `DispatchID`, so equal content means the same write. A
   lost compare-and-swap must return an error. Dispatch and outcome writes
   ignore cancellation, so enforce your own storage timeout.
+- Never reuse a revision for a request ID. Do not delete a record and let
+  `Create` save it again at revision 1, because a write that expects an old
+  revision could then succeed.
 - `Create` or `ResultText` failures terminate the run before the request event.
 - Storage is the source of truth. If the run ends after `Create` returned nil
   but before `EventToolApprovalRequested` was delivered, the record stays

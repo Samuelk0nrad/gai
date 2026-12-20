@@ -212,6 +212,11 @@ func TestDurableDetachedApprovalSurvivesRecovery(t *testing.T) {
 	if marker == nil || records.creates != 1 || effects.Load() != 0 {
 		t.Fatalf("marker=%v creates=%d effects=%d", marker, records.creates, effects.Load())
 	}
+	// Library versions without detached approvals reject the handoff's
+	// continuation instead of running the call.
+	if version := cp.Stages[0].Continuation.Version; version != 2 {
+		t.Fatalf("continuation version %d", version)
+	}
 	// A detached request is not a deferred approval: Resume cannot decide it.
 	if _, err := agent.New(def).Resume(context.Background(), cp, agent.ResumeInput{CommandID: "approve", Approvals: []loop.ToolApprovalDecision{{RequestID: marker.ID, Approved: true}}}, store.durability()); !errors.Is(err, loop.ErrContinuation) {
 		t.Fatal(err)
@@ -235,6 +240,9 @@ func TestDurableDetachedApprovalSurvivesRecovery(t *testing.T) {
 	if records.creates != 2 || record.Request.ID != marker.ID || !record.Pending() {
 		t.Fatalf("creates=%d record=%+v", records.creates, record)
 	}
+	if version := store.load().Stages[0].Continuation.Version; version != 2 {
+		t.Fatalf("resumed continuation version %d", version)
+	}
 	final := store.load().Stages[0].Continuation.Generations
 	invocation := final[len(final)-2].Invocations[0]
 	if invocation.Result == nil || invocation.Result.IsError || invocation.Execution.State != loop.ToolNotStarted {
@@ -249,6 +257,46 @@ func TestDurableDetachedApprovalSurvivesRecovery(t *testing.T) {
 	defer mu.Unlock()
 	if len(seen) != 1 || seen[0].InvocationID != invocation.ID || seen[0].RunID != "logical-run" || seen[0].StageID != agent.PrimaryStageID || seen[0].Attempt != 1 {
 		t.Fatalf("handler identity: %+v", seen)
+	}
+}
+
+// Steering that cancels the call while its approval is prepared replaces the
+// handoff in the commit that adds it. The continuation keeps version 2 without
+// a handoff, and every stored checkpoint stays valid for Resume.
+func TestSteeringRacingDetachedHandoffKeepsCheckpointsValid(t *testing.T) {
+	var w *agent.Workflow
+	tool := durableTool(t, "write", func(context.Context, ai.ToolCall) (string, error) {
+		t.Error("canceled call ran")
+		return "", nil
+	})
+	model := &durableModel{responses: [][]ai.Token{calls("write"), response("replanned")}}
+	records := &approvalRecords{}
+	def := durableDefinition(model, tool)
+	def.ToolPolicy = requireApproval()
+	def.DetachedApprovals = records.config()
+	def.ToolApprovalPreparer = loop.ToolApprovalPreparerFunc(func(context.Context, loop.ToolApprovalRequest) (loop.ToolApprovalPreview, error) {
+		steer(t, w, "replan", "use the new address", agent.CancelUnstartedTools)
+		return loop.ToolApprovalPreview{Summary: "Write"}, nil
+	})
+	store := &checkpointStore{}
+	raced := false
+	store.hook = func(next agent.Checkpoint) error {
+		if err := next.Validate(); err != nil {
+			t.Errorf("checkpoint %d is invalid: %v", next.Revision, err)
+		}
+		c := next.Stages[0].Continuation
+		if c.Version == 2 && c.Pending != nil && len(c.Pending.Invocations) == 1 && c.Pending.Invocations[0].CanceledBySteering && c.Pending.Invocations[0].DetachedApproval == nil {
+			raced = true
+		}
+		return nil
+	}
+	w = newDurableRun(t, agent.New(def), store)
+	result := runDurable(t, w)
+	if result.Status != agent.StatusSucceeded || result.Text != "replanned" || !raced || records.creates != 0 {
+		t.Fatalf("status=%s text=%q raced=%v creates=%d", result.Status, result.Text, raced, records.creates)
+	}
+	if err := store.load().Validate(); err != nil {
+		t.Fatal(err)
 	}
 }
 
