@@ -367,6 +367,9 @@ batch that contains detached approvals completes, so the loop ends without
 another model request and without a reply from the model. Result processors
 filter the synthetic text like any other result and may rewrite it.
 
+In a durable run, a pause stops new handoffs: `Create` and the event wait for
+`Resume` (see [Checkpointed workflows](checkpointed-workflows.md)).
+
 When the person decides, resolve the saved record, without a model request:
 
 ```go

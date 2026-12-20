@@ -300,6 +300,214 @@ func TestSteeringRacingDetachedHandoffKeepsCheckpointsValid(t *testing.T) {
 	}
 }
 
+// runCountingRequests runs w to its end and lists the request IDs of its
+// approval request events.
+func runCountingRequests(t *testing.T, w *agent.Workflow) (agent.WorkflowResult, []string) {
+	t.Helper()
+	var requested []string
+	for event := range w.RunEvents(context.Background()) {
+		if event.Type == agent.EventToolApprovalRequested {
+			id := ""
+			if event.ToolApproval != nil {
+				id = event.ToolApproval.ID
+			}
+			requested = append(requested, id)
+		}
+	}
+	result, err := w.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result, requested
+}
+
+// A pause requested while policy or the approval preparer runs stops the batch
+// before anything is handed off, so Resume evaluates the call again.
+func TestPauseBeforeDetachedHandoffSavesNothing(t *testing.T) {
+	for _, during := range []string{"policy", "preparer"} {
+		t.Run(during, func(t *testing.T) {
+			var effects atomic.Int32
+			tool := durableTool(t, "write", func(context.Context, ai.ToolCall) (string, error) { effects.Add(1); return "done", nil })
+			records := &approvalRecords{}
+			var w *agent.Workflow
+			def := durableDefinition(&durableModel{responses: [][]ai.Token{calls("write"), response("written")}}, tool)
+			def.DetachedApprovals = records.config()
+			def.ToolPolicy = loop.ToolPolicyFunc(func(context.Context, loop.ToolPolicyInput) (loop.ToolDecision, error) {
+				if during == "policy" {
+					_ = w.RequestPause()
+				}
+				return loop.ToolDecision{Action: loop.ToolRequireApproval, Code: "external_write"}, nil
+			})
+			def.ToolApprovalPreparer = loop.ToolApprovalPreparerFunc(func(context.Context, loop.ToolApprovalRequest) (loop.ToolApprovalPreview, error) {
+				if during == "preparer" {
+					_ = w.RequestPause()
+				}
+				return loop.ToolApprovalPreview{Summary: "Write"}, nil
+			})
+			store := &checkpointStore{}
+			w = newDurableRun(t, agent.New(def), store)
+			result, requested := runCountingRequests(t, w)
+			if result.Status != agent.StatusPaused || len(requested) != 0 || records.creates != 0 || effects.Load() != 0 {
+				t.Fatalf("status=%s requested=%v creates=%d effects=%d", result.Status, requested, records.creates, effects.Load())
+			}
+			cp := store.load()
+			if err := cp.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			inv := pending(cp).Invocations[0]
+			if inv.DetachedApproval != nil || inv.Execution.ApprovalID != "" || inv.Disposition != loop.InvocationPlanned {
+				t.Fatalf("invocation: %+v", inv)
+			}
+			// Nothing was handed off, so library versions without detached
+			// approvals can still resume the run.
+			if version := cp.Stages[0].Continuation.Version; version != 1 {
+				t.Fatalf("continuation version %d", version)
+			}
+			def.ToolPolicy = loop.ToolPolicyFunc(func(context.Context, loop.ToolPolicyInput) (loop.ToolDecision, error) {
+				return loop.ToolDecision{Action: loop.ToolAllow}, nil
+			})
+			resumed, err := agent.New(def).Resume(context.Background(), cp, agent.ResumeInput{}, store.durability())
+			if err != nil {
+				t.Fatal(err)
+			}
+			result = runDurable(t, resumed)
+			if result.Status != agent.StatusSucceeded || result.Text != "written" || effects.Load() != 1 || records.creates != 0 {
+				t.Fatalf("status=%s text=%q effects=%d creates=%d", result.Status, result.Text, effects.Load(), records.creates)
+			}
+		})
+	}
+}
+
+// A pause observed after the handoff is saved stops before its record is
+// created, also when a resumed execution restored the handoff. The next Resume
+// creates and announces the saved request.
+func TestPauseAfterDetachedHandoffCreatesOnResume(t *testing.T) {
+	var reads atomic.Int32
+	write := durableTool(t, "write", func(context.Context, ai.ToolCall) (string, error) {
+		t.Error("handed-off call ran")
+		return "", nil
+	})
+	read := durableTool(t, "read", func(context.Context, ai.ToolCall) (string, error) { reads.Add(1); return "read", nil })
+	records := &approvalRecords{}
+	var current *agent.Workflow
+	var pauseOnRead atomic.Bool
+	def := durableDefinition(&durableModel{responses: [][]ai.Token{calls("write", "read"), response("Tap Approve.")}}, write, read)
+	def.DetachedApprovals = records.config()
+	def.ToolPolicy = loop.ToolPolicyFunc(func(_ context.Context, input loop.ToolPolicyInput) (loop.ToolDecision, error) {
+		if input.Call.Name == "write" {
+			return loop.ToolDecision{Action: loop.ToolRequireApproval, Code: "external_write"}, nil
+		}
+		if pauseOnRead.Load() {
+			_ = current.RequestPause()
+		}
+		return loop.ToolDecision{Action: loop.ToolAllow}, nil
+	})
+	store := &checkpointStore{}
+	var markerID string
+	store.hook = func(next agent.Checkpoint) error {
+		if p := pending(next); markerID == "" && p != nil && p.Invocations[0].DetachedApproval != nil {
+			markerID = p.Invocations[0].DetachedApproval.ID
+			_ = current.RequestPause()
+		}
+		return nil
+	}
+	saved := func(label string) agent.Checkpoint {
+		t.Helper()
+		cp := store.load()
+		if err := cp.Validate(); err != nil {
+			t.Fatal(label, err)
+		}
+		inv := pending(cp).Invocations[0]
+		if inv.DetachedApproval == nil || inv.DetachedApproval.ID != markerID || inv.Disposition != loop.InvocationPlanned || inv.Result != nil || cp.Stages[0].Continuation.Version != 2 {
+			t.Fatalf("%s: %+v", label, inv)
+		}
+		return cp
+	}
+
+	current = newDurableRun(t, agent.New(def), store)
+	result, requested := runCountingRequests(t, current)
+	if result.Status != agent.StatusPaused || len(requested) != 0 || records.creates != 0 || reads.Load() != 0 {
+		t.Fatalf("status=%s requested=%v creates=%d reads=%d", result.Status, requested, records.creates, reads.Load())
+	}
+	cp := saved("pause during the handoff commit")
+
+	pauseOnRead.Store(true)
+	var err error
+	current, err = agent.New(def).Resume(context.Background(), cp, agent.ResumeInput{}, store.durability())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, requested = runCountingRequests(t, current)
+	if result.Status != agent.StatusPaused || len(requested) != 0 || records.creates != 0 || reads.Load() != 0 {
+		t.Fatalf("resumed: status=%s requested=%v creates=%d reads=%d", result.Status, requested, records.creates, reads.Load())
+	}
+	cp = saved("pause in a resumed execution")
+
+	pauseOnRead.Store(false)
+	current, err = agent.New(def).Resume(context.Background(), cp, agent.ResumeInput{}, store.durability())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, requested = runCountingRequests(t, current)
+	if result.Status != agent.StatusSucceeded || result.Text != "Tap Approve." || len(requested) != 1 || requested[0] != markerID || records.creates != 1 || reads.Load() != 1 {
+		t.Fatalf("final: status=%s text=%q requested=%v creates=%d reads=%d", result.Status, result.Text, requested, records.creates, reads.Load())
+	}
+	record := records.only(t)
+	if record.Request.ID != markerID || record.Invocation == nil || record.Invocation.InvocationID != pending(cp).Invocations[0].ID || !record.Pending() {
+		t.Fatalf("record: %+v", record)
+	}
+}
+
+// A pause observed between two creates in one batch stops before the second.
+func TestPauseBetweenDetachedCreatesStopsTheBatch(t *testing.T) {
+	tool := durableTool(t, "write", func(context.Context, ai.ToolCall) (string, error) {
+		t.Error("handed-off call ran")
+		return "", nil
+	})
+	records := &approvalRecords{}
+	var w *agent.Workflow
+	var paused atomic.Bool
+	records.onCreate = func(loop.DetachedApproval) {
+		if paused.CompareAndSwap(false, true) {
+			_ = w.RequestPause()
+		}
+	}
+	def := durableDefinition(&durableModel{responses: [][]ai.Token{calls("write", "write"), response("Tap Approve.")}}, tool)
+	def.ToolPolicy = requireApproval()
+	def.DetachedApprovals = records.config()
+	store := &checkpointStore{}
+	w = newDurableRun(t, agent.New(def), store)
+	result, requested := runCountingRequests(t, w)
+	if result.Status != agent.StatusPaused || len(requested) != 1 || records.creates != 1 {
+		t.Fatalf("status=%s requested=%v creates=%d", result.Status, requested, records.creates)
+	}
+	cp := store.load()
+	if err := cp.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// Both handoffs were saved before the pause, so Resume keeps their IDs.
+	var markers []string
+	for _, inv := range pending(cp).Invocations {
+		if inv.DetachedApproval == nil {
+			t.Fatalf("handoff not saved: %+v", inv)
+		}
+		markers = append(markers, inv.DetachedApproval.ID)
+	}
+	resumed, err := agent.New(def).Resume(context.Background(), cp, agent.ResumeInput{}, store.durability())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, requested = runCountingRequests(t, resumed)
+	if result.Status != agent.StatusSucceeded || !reflect.DeepEqual(requested, markers) || records.creates != 3 || len(records.records) != 2 {
+		t.Fatalf("status=%s requested=%v markers=%v creates=%d records=%d", result.Status, requested, markers, records.creates, len(records.records))
+	}
+	for _, id := range markers {
+		if record, ok := records.records[id]; !ok || !record.Pending() {
+			t.Fatalf("record %s: %+v", id, record)
+		}
+	}
+}
+
 // Recovery neither calls the model nor runs the tool, so it works when runs
 // supply their model through per-run overrides.
 func TestRecoverDetachedApprovalNeedsNoModel(t *testing.T) {

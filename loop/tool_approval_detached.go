@@ -270,11 +270,12 @@ func (d *durableLoop) restoreDetached(tasks []scheduledTool, configured bool) er
 // durable loop first saves each new request with its invocation, so recovery
 // creates the same request again instead of a duplicate, and the call never
 // runs within the loop afterwards. Create happens before the request event, so
-// a consumer of the event can rely on the saved record.
+// a consumer of the event can rely on the saved record. Once the loop observes
+// a pause it hands off and announces nothing more: a request saved before then
+// is created on Resume, and other calls are evaluated again.
 func (l *Loop) detachedToolApprovals(ctx context.Context, tasks []scheduledTool, events chan<- Event, iteration, attempt, retry int) error {
 	d := l.durable
 	requests := make([]*ToolApprovalRequest, len(tasks))
-	created := false
 	for i := range tasks {
 		task := &tasks[i]
 		if err := ctx.Err(); err != nil {
@@ -297,15 +298,26 @@ func (l *Loop) detachedToolApprovals(ctx context.Context, tasks []scheduledTool,
 				continue
 			}
 			request = &fresh
-			if d != nil {
-				saved := fresh.Clone()
-				d.state.Pending.Invocations[i].DetachedApproval = &saved
-				created = true
-			}
 		}
 		task.execution.ApprovalID = request.ID
 		task.execution.Approval = ToolDecision{Action: ToolRequireApproval, Code: approvalDetachedCode}
 		requests[i] = request
+	}
+	// A pause requested while policy or a preparer ran stops the batch before
+	// any request is saved. The pause commits the loop state as it is, so no
+	// handoff may be written to it before this check.
+	if d.pausing() {
+		return ErrPaused
+	}
+	created := false
+	if d != nil {
+		for i, request := range requests {
+			if request != nil && tasks[i].detached == nil {
+				saved := request.Clone()
+				d.state.Pending.Invocations[i].DetachedApproval = &saved
+				created = true
+			}
+		}
 	}
 	if d != nil && created {
 		for i := range tasks {
@@ -326,6 +338,11 @@ func (l *Loop) detachedToolApprovals(ctx context.Context, tasks []scheduledTool,
 		// took the canceled record with it; nothing was handed off.
 		if d != nil && d.canceledBySteering(i) {
 			continue
+		}
+		// The handoff is saved, as after a crash before Create: Resume creates
+		// and announces the record.
+		if d.pausing() {
+			return ErrPaused
 		}
 		approval := DetachedApproval{
 			Version: DetachedApprovalVersion, Revision: 1, Request: request.Clone(), Disposition: InvocationPlanned,
