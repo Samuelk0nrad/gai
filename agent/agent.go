@@ -149,6 +149,11 @@ func (a *Agent) NewRun(ctx context.Context, input RunInput) (*Workflow, error) {
 	if err := validateDurability(a, input); err != nil {
 		return nil, err
 	}
+	if input.Durability != nil {
+		if err := validateApprovalModes(a, *input.Durability, nil); err != nil {
+			return nil, err
+		}
+	}
 	input = cloneRunInput(input)
 	if input.Durability != nil {
 		var err error

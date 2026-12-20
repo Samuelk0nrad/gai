@@ -67,7 +67,8 @@ type Durability struct {
 	// in-process resolver. A missing resolver otherwise retains refusal behavior.
 	// It pauses the run until Resume supplies decisions. For approvals that
 	// finish the turn instead, use Definition.DetachedApprovals; the two
-	// cannot be combined.
+	// cannot be combined. Resume accepts DetachedApprovals on a stage that
+	// already completed or was skipped, because that stage does not run again.
 	DeferredApprovals bool
 }
 
@@ -568,23 +569,38 @@ func validateDurability(a *Agent, input RunInput) error {
 	if err := validateMiddleware(a.def.Middleware); err != nil {
 		return err
 	}
-	if d.DeferredApprovals && a.def.DetachedApprovals != nil {
-		return fmt.Errorf("%w: DeferredApprovals cannot be combined with DetachedApprovals", ErrDurability)
-	}
 	seen := map[string]bool{PrimaryStageID: true}
 	for _, mw := range a.def.Middleware {
 		m, ok := mw.(*AgentMiddleware)
 		if !ok || m == nil || m.config.ID == "" || seen[m.config.ID] {
 			return ErrUnsupportedDurableMiddleware
 		}
-		if d.DeferredApprovals && m.agent != nil && m.agent.def.DetachedApprovals != nil {
-			return fmt.Errorf("%w: DeferredApprovals cannot be combined with DetachedApprovals", ErrDurability)
-		}
 		seen[m.config.ID] = true
 	}
 	_, err := json.Marshal(input.Meta)
 	if err != nil {
 		return fmt.Errorf("%w: metadata must be JSON: %w", ErrDurability, err)
+	}
+	return nil
+}
+
+// validateApprovalModes rejects DetachedApprovals on a stage that can still run
+// in a workflow with deferred approvals. It runs after validateDurability.
+// finished reports whether the stage at an index (0 is the primary) completed
+// or was skipped: such a stage is replayed and never runs again. A nil finished
+// means every stage can run.
+func validateApprovalModes(a *Agent, d Durability, finished func(int) bool) error {
+	if !d.DeferredApprovals {
+		return nil
+	}
+	stages := []*Agent{a}
+	for _, mw := range a.def.Middleware {
+		stages = append(stages, mw.(*AgentMiddleware).agent)
+	}
+	for i, stage := range stages {
+		if stage.def.DetachedApprovals != nil && (finished == nil || !finished(i)) {
+			return fmt.Errorf("%w: DeferredApprovals cannot be combined with DetachedApprovals", ErrDurability)
+		}
 	}
 	return nil
 }
@@ -648,6 +664,9 @@ func (a *Agent) Resume(ctx context.Context, checkpoint Checkpoint, input ResumeI
 		if s.ID != m.config.ID || s.Name != m.name() || s.Output != m.config.Output {
 			return nil, ErrDefinitionRevision
 		}
+	}
+	if err := validateApprovalModes(a, durability, func(i int) bool { return checkpoint.Stages[i].Complete }); err != nil {
+		return nil, err
 	}
 	var previous *ContinuationCommand
 	for i := range checkpoint.Commands {

@@ -384,6 +384,62 @@ func TestDetachedApprovalsRejectDeferredDurability(t *testing.T) {
 	}
 }
 
+// A run paused on a deferred approval resumes when a stage that already
+// completed or was skipped now enables detached approvals: that stage only
+// replays. The paused stage itself still cannot enable them.
+func TestResumeAllowsDetachedApprovalsOnFinishedStages(t *testing.T) {
+	var effects atomic.Int32
+	tool := durableTool(t, "write", func(context.Context, ai.ToolCall) (string, error) { effects.Add(1); return "done", nil })
+	approverModel := &durableModel{responses: [][]ai.Token{calls("write"), response("approved")}}
+	records := &approvalRecords{}
+	build := func(detached ...string) *agent.Agent {
+		defs := map[string]*agent.Definition{}
+		primary := durableDefinition(&durableModel{responses: [][]ai.Token{response("main")}})
+		skipped := durableDefinition(&durableModel{})
+		approver := durableDefinition(approverModel, tool)
+		approver.ToolPolicy = requireApproval()
+		defs["main"], defs["skipped"], defs["approver"] = &primary, &skipped, &approver
+		for _, id := range detached {
+			defs[id].DetachedApprovals = records.config()
+		}
+		primary.Middleware = []agent.Middleware{
+			agent.NewAgentMiddleware(agent.New(skipped), agent.AgentMiddlewareConfig{ID: "skipped", ShouldRun: func(agent.WorkflowResult) bool { return false }}),
+			agent.NewAgentMiddleware(agent.New(approver), agent.AgentMiddlewareConfig{ID: "approver", Output: agent.AppendOutput}),
+		}
+		return agent.New(primary)
+	}
+	store := &checkpointStore{}
+	durability := store.durability()
+	durability.DeferredApprovals = true
+	w, err := build().NewRun(context.Background(), agent.RunInput{Durability: &durability})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := runDurable(t, w); result.Status != agent.StatusPaused {
+		t.Fatal(result.Status)
+	}
+	cp := store.load()
+	if cp.ActiveStageID != "approver" || !cp.Stages[0].Complete || !cp.Stages[1].Skipped {
+		t.Fatalf("checkpoint: %+v", cp)
+	}
+	approval := pending(cp).Invocations[0].Approval
+	input := agent.ResumeInput{CommandID: "approve", Approvals: []loop.ToolApprovalDecision{{RequestID: approval.ID, Approved: true}}}
+	if _, err := build("approver").Resume(context.Background(), cp, input, durability); !errors.Is(err, agent.ErrDurability) {
+		t.Fatal("paused stage accepted detached approvals:", err)
+	}
+	if !reflect.DeepEqual(cp, store.load()) {
+		t.Fatal("rejected resume claimed the checkpoint")
+	}
+	resumed, err := build("main", "skipped").Resume(context.Background(), cp, input, durability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := runDurable(t, resumed)
+	if result.Status != agent.StatusSucceeded || result.Text != "mainapproved" || effects.Load() != 1 || records.creates != 0 {
+		t.Fatal(result.Status, result.Text, effects.Load(), records.creates)
+	}
+}
+
 // Deferred pause/resume is unchanged; a configured preparer refuses invalid
 // input without pausing and persists the preview of valid requests.
 func TestDeferredApprovalWithPreparer(t *testing.T) {
