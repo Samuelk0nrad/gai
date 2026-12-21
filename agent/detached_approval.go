@@ -11,15 +11,19 @@ import (
 type DetachedApprovalInput struct {
 	// CommandID is the application's idempotency key for this decision.
 	// Redelivering the same command and decision returns the saved outcome.
-	// Use a new one for each decision: a recovery that reopens the record
-	// retires its command (see loop.DetachedApprovalResolution).
+	// Use a new one for each decision, and reuse it on redelivery: a recovery
+	// that reopens the record retires its command (see
+	// loop.DetachedApprovalResolution).
 	CommandID string
 	// Decision must echo the record's request ID.
 	Decision loop.ToolApprovalDecision
 	// Execution applies the same overrides as the run that requested the
 	// approval, such as a per-session ToolPolicy, Tools or ToolExecution. Nil
-	// uses the Definition. Only tool, policy, timeout and processor settings
-	// matter: no model request is made.
+	// uses the Definition. They are resolved and validated as for a run, so
+	// the Definition and Execution must still form a valid run configuration,
+	// with a model and a ToolChoice that names registered tools. Only the
+	// tools, policy, ToolExecution, result processor and the model's media
+	// support affect the resolution; no model request is made.
 	Execution *ExecutionOverrides
 }
 

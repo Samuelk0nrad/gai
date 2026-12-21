@@ -381,8 +381,19 @@ record, err := worker.ResolveDetachedApproval(ctx, saved, agent.DetachedApproval
 ```
 
 `CommandID` is the idempotency key of one decision. Use a new one for each
-decision a person makes. Including the record's `Attempt`, as above, gives a
-double tap the same ID and a decision after a recovery a new one.
+decision a person makes, and build it once, from the pending record the person
+decided on. Including that record's `Attempt`, as above, gives a double tap the
+same ID and a decision after a recovery a new one. Keep the ID with the
+decision and reuse it on redelivery. Do not derive it again from a reloaded
+record: a dispatch increments `Attempt`, so the ID would change, and the
+redelivery would get `loop.ErrDetachedApprovalConflict` instead of the saved
+outcome.
+
+`Execution` is resolved and validated as for a run, so the definition and the
+overrides must still form a valid run configuration, with a model and a
+`ToolChoice` that names registered tools. Only the tools, policy,
+`ToolExecution`, result processor and the model's media support affect the
+resolution.
 
 Observations and result processing, for a denial too, use the record's `RunID`
 unless `ctx` already carries an observation run ID. An approval:

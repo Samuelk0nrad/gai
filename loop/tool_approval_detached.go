@@ -424,9 +424,13 @@ func createDetachedApproval(ctx context.Context, store *DetachedApprovals, appro
 //
 // Use a new CommandID for each decision a person makes. A recovery that
 // returns the record to pending retires its command, and only a new command
-// resolves it again. Deriving the ID from the record's Attempt, such as
-// fmt.Sprintf("card-7:approve:%d", approval.Attempt), gives one ID per
-// decision: a double tap repeats it, and a recovery changes it.
+// resolves it again. Build the ID once, from the pending record the person
+// decided on, such as fmt.Sprintf("card-7:approve:%d", approval.Attempt), and
+// keep it with the decision: a double tap repeats it, and a decision after a
+// recovery gets a new one. Reuse it on redelivery. Deriving it again from a
+// reloaded record changes it once the call is dispatched, because a dispatch
+// increments Attempt, and the redelivery then gets ErrDetachedApprovalConflict
+// instead of the saved outcome.
 type DetachedApprovalResolution struct {
 	CommandID string
 	Decision  ToolApprovalDecision
