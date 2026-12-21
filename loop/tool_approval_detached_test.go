@@ -754,9 +754,12 @@ func TestResolveDetachedApprovalUncertainOutcomes(t *testing.T) {
 		}
 	})
 	t.Run("canceled before the handler starts", func(t *testing.T) {
+		var retried atomic.Bool
 		tool := schedulerTool(t, "write", ToolOptions{}, func(context.Context, ai.ToolCall) (string, error) {
-			t.Error("handler started after cancellation")
-			return "", nil
+			if !retried.Load() {
+				t.Error("handler started after cancellation")
+			}
+			return "done", nil
 		})
 		store := newApprovalStore()
 		l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: store.config(t)}
@@ -773,6 +776,14 @@ func TestResolveDetachedApprovalUncertainOutcomes(t *testing.T) {
 		}
 		if saved := store.only(t); !saved.Pending() {
 			t.Fatalf("saved %+v", saved)
+		}
+		// The command got no outcome, so a revert does not retire it: its
+		// redelivery is the retry.
+		store.afterCommit = nil
+		retried.Store(true)
+		done, err := l.ResolveDetachedApproval(t.Context(), got, approve(pending, "tap-1"))
+		if err != nil || done.Result.Text() != "done" || done.Attempt != 1 || len(done.RetiredCommandIDs) != 0 {
+			t.Fatalf("retry: err=%v %+v", err, done)
 		}
 	})
 	t.Run("processing failure", func(t *testing.T) {
@@ -799,6 +810,37 @@ func TestResolveDetachedApprovalUncertainOutcomes(t *testing.T) {
 		}
 		if _, err := l.RecoverDetachedApproval(t.Context(), done, ToolRecoveryResolution{InvocationID: pending.Request.ID, Action: UseVerifiedResult, Result: verified}); !errors.Is(err, ErrDetachedApproval) {
 			t.Fatal("recovered a known outcome", err)
+		}
+		// A verified result keeps the command: its redelivery returns the
+		// record.
+		commits := store.commitCount()
+		again, err := l.ResolveDetachedApproval(t.Context(), done, approve(pending, "tap-1"))
+		if err != nil || again.Revision != done.Revision || len(again.RetiredCommandIDs) != 0 || store.commitCount() != commits || invoked.Load() != 1 {
+			t.Fatalf("redelivery: err=%v %+v", err, again)
+		}
+	})
+	t.Run("replay after a processing failure", func(t *testing.T) {
+		var invoked atomic.Int32
+		tool := schedulerTool(t, "write", ToolOptions{}, func(context.Context, ai.ToolCall) (string, error) { invoked.Add(1); return "raw", nil })
+		store := newApprovalStore()
+		l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: store.config(t)}
+		pending := handoff(t, l, store, "write")
+		l.ToolResultProcessor = failingProcessor{}
+		failed, err := l.ResolveDetachedApproval(t.Context(), pending, approve(pending, "tap-1"))
+		if !errors.Is(err, ErrToolResultProcess) || !failed.ProcessingFailed {
+			t.Fatalf("err=%v %+v", err, failed)
+		}
+		reopened, err := l.RecoverDetachedApproval(t.Context(), failed, ToolRecoveryResolution{InvocationID: pending.Request.ID, Action: ReplayInvocation, SafeReplay: true})
+		if err != nil || !reopened.Pending() || reopened.Attempt != 1 || !slices.Equal(reopened.RetiredCommandIDs, []string{"tap-1"}) {
+			t.Fatalf("err=%v %+v", err, reopened)
+		}
+		if _, err := l.ResolveDetachedApproval(t.Context(), reopened, approve(pending, "tap-1")); !errors.Is(err, ErrDetachedApprovalConflict) {
+			t.Fatal("the retired command ran the call again", err)
+		}
+		l.ToolResultProcessor = nil
+		done, err := l.ResolveDetachedApproval(t.Context(), reopened, approve(pending, "tap-2"))
+		if err != nil || done.Result.Text() != "raw" || done.Attempt != 2 || invoked.Load() != 2 {
+			t.Fatalf("err=%v %+v", err, done)
 		}
 	})
 	t.Run("handler panic", func(t *testing.T) {
@@ -1071,10 +1113,105 @@ func TestResolveDetachedApprovalUncertainOutcomes(t *testing.T) {
 	})
 }
 
+// A recovery that reopens a dispatch retires its command, so a delayed copy of
+// that command cannot take the reopened approval, whatever its decision.
+func TestRecoveryRetiresDetachedCommand(t *testing.T) {
+	for name, recovery := range map[string]ToolRecoveryResolution{
+		"confirm not executed": {Action: ConfirmNotExecuted},
+		"replay":               {Action: ReplayInvocation, SafeReplay: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var invoked atomic.Int32
+			started := make(chan struct{}, 1)
+			tool := schedulerTool(t, "write", ToolOptions{}, func(ctx context.Context, _ ai.ToolCall) (string, error) {
+				invoked.Add(1)
+				if invocation, _ := InvocationFromContext(ctx); invocation.Attempt < 3 {
+					started <- struct{}{}
+					<-ctx.Done()
+					return "", ctx.Err()
+				}
+				return "done", nil
+			})
+			store := newApprovalStore()
+			l := &Loop{Tools: []Tool{tool}, ToolPolicy: approvalRequired("review"), DetachedApprovals: store.config(t)}
+			pending := handoff(t, l, store, "write")
+			recovery.InvocationID = pending.Request.ID
+			deny := func(command string) DetachedApprovalResolution {
+				return DetachedApprovalResolution{CommandID: command, Decision: ToolApprovalDecision{RequestID: pending.Request.ID}}
+			}
+			// interrupt dispatches command and stops its handler, then
+			// recovers the record.
+			interrupt := func(record DetachedApproval, command string) DetachedApproval {
+				t.Helper()
+				ctx, cancel := context.WithCancel(t.Context())
+				go func() { <-started; cancel() }()
+				dispatched, err := l.ResolveDetachedApproval(ctx, record, approve(pending, command))
+				if !errors.Is(err, context.Canceled) || dispatched.Disposition != InvocationDispatched {
+					t.Fatalf("%s: err=%v %+v", command, err, dispatched)
+				}
+				reopened, err := l.RecoverDetachedApproval(t.Context(), dispatched, recovery)
+				if err != nil || !reopened.Pending() {
+					t.Fatalf("recover %s: err=%v %+v", command, err, reopened)
+				}
+				return reopened
+			}
+			// rejected checks that every decision under a retired command
+			// leaves the record and the handler alone.
+			rejected := func(record DetachedApproval, commands ...string) {
+				t.Helper()
+				commits, calls := store.commitCount(), invoked.Load()
+				for _, command := range commands {
+					for _, resolution := range []DetachedApprovalResolution{approve(pending, command), deny(command)} {
+						if got, err := l.ResolveDetachedApproval(t.Context(), record, resolution); !errors.Is(err, ErrDetachedApprovalConflict) || got.Revision != record.Revision {
+							t.Fatalf("retired %s (approved=%v) applied: err=%v %+v", command, resolution.Decision.Approved, err, got)
+						}
+					}
+				}
+				if store.commitCount() != commits || invoked.Load() != calls {
+					t.Fatal("a retired command changed the record or ran the call")
+				}
+			}
+
+			first := interrupt(pending, "tap-1")
+			if saved := store.only(t); first.Attempt != 1 || !slices.Equal(saved.RetiredCommandIDs, []string{"tap-1"}) {
+				t.Fatalf("first recovery: %+v, saved %+v", first, saved)
+			}
+			rejected(first, "tap-1")
+			second := interrupt(first, "tap-2")
+			if !slices.Equal(store.only(t).RetiredCommandIDs, []string{"tap-1", "tap-2"}) {
+				t.Fatalf("second recovery: %+v", second)
+			}
+			rejected(second, "tap-1", "tap-2")
+			done, err := l.ResolveDetachedApproval(t.Context(), second, approve(pending, "tap-3"))
+			if err != nil || done.Result.Text() != "done" || done.Attempt != 3 || invoked.Load() != 3 {
+				t.Fatalf("err=%v %+v", err, done)
+			}
+			if again, err := l.ResolveDetachedApproval(t.Context(), done, approve(pending, "tap-3")); err != nil || again.Revision != done.Revision {
+				t.Fatalf("redelivery of the owning command: err=%v %+v", err, again)
+			}
+			rejected(done, "tap-1", "tap-2")
+		})
+	}
+}
+
 type failingProcessor struct{}
 
 func (failingProcessor) Process(context.Context, ToolPolicyInput, ToolResult) (ToolResult, error) {
 	return ToolResult{}, errors.New("redactor offline")
+}
+
+// Recovery appends to a clone's retired commands, so a clone must not share
+// their backing array.
+func TestDetachedApprovalCloneCopiesRetiredCommands(t *testing.T) {
+	original := DetachedApproval{RetiredCommandIDs: append(make([]string, 0, 4), "a")}
+	clone := original.Clone()
+	clone.RetiredCommandIDs[0] = "b"
+	if grown := append(clone.RetiredCommandIDs, "c"); len(grown) != 2 {
+		t.Fatal(grown)
+	}
+	if original.RetiredCommandIDs[0] != "a" || original.RetiredCommandIDs[:2][1] != "" {
+		t.Fatalf("clone shares retired commands: %v", original.RetiredCommandIDs[:2])
+	}
 }
 
 func TestDetachedApprovalValidate(t *testing.T) {
@@ -1093,6 +1230,18 @@ func TestDetachedApprovalValidate(t *testing.T) {
 	dispatch(&dispatched)
 	if err := dispatched.Validate(); err != nil {
 		t.Fatal(err)
+	}
+	// Records after one recovery: reopened, then denied, or dispatched again.
+	reopened := valid.Clone()
+	reopened.Attempt, reopened.RetiredCommandIDs = 1, []string{"a"}
+	denied := reopened.Clone()
+	denied.Disposition, denied.CommandID, denied.Decision, denied.Result = InvocationCompleted, "x", &ToolApprovalDecision{RequestID: "r"}, result
+	redispatched := dispatched.Clone()
+	redispatched.Attempt, redispatched.RetiredCommandIDs = 2, []string{"a"}
+	for _, a := range []DetachedApproval{reopened, denied, redispatched} {
+		if err := a.Validate(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cases := map[string]func(*DetachedApproval){
 		"pending dispatch time": func(a *DetachedApproval) { a.DispatchedAt = at },
@@ -1144,6 +1293,27 @@ func TestDetachedApprovalValidate(t *testing.T) {
 			a.Result = &ai.ToolResult{ToolCallID: "other", Name: "write", Parts: ai.TextParts("ok")}
 		},
 		"unknown disposition": func(a *DetachedApproval) { a.Disposition = "lost" },
+		"empty retired command": func(a *DetachedApproval) {
+			*a = redispatched.Clone()
+			a.RetiredCommandIDs = []string{""}
+		},
+		"duplicate retired command": func(a *DetachedApproval) {
+			a.Attempt, a.RetiredCommandIDs = 2, []string{"a", "a"}
+		},
+		"retired current command": func(a *DetachedApproval) {
+			*a = redispatched.Clone()
+			a.CommandID, a.RetiredCommandIDs = "x", []string{"x"}
+		},
+		"too many retired commands": func(a *DetachedApproval) { a.RetiredCommandIDs = []string{"a"} },
+		"too few retired commands":  func(a *DetachedApproval) { a.Attempt = 1 },
+		"dispatched with a retired command per attempt": func(a *DetachedApproval) {
+			*a = dispatched.Clone()
+			a.RetiredCommandIDs = []string{"a"}
+		},
+		"dispatched missing a retired command": func(a *DetachedApproval) {
+			*a = redispatched.Clone()
+			a.RetiredCommandIDs = nil
+		},
 	}
 	for name, change := range cases {
 		t.Run(name, func(t *testing.T) {

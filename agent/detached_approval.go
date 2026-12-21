@@ -11,6 +11,8 @@ import (
 type DetachedApprovalInput struct {
 	// CommandID is the application's idempotency key for this decision.
 	// Redelivering the same command and decision returns the saved outcome.
+	// Use a new one for each decision: a recovery that reopens the record
+	// retires its command (see loop.DetachedApprovalResolution).
 	CommandID string
 	// Decision must echo the record's request ID.
 	Decision loop.ToolApprovalDecision

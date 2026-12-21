@@ -20,9 +20,10 @@ var (
 	// ErrDetachedApproval identifies an invalid detached approval record,
 	// resolution or configuration.
 	ErrDetachedApproval = errors.New("invalid detached tool approval")
-	// ErrDetachedApprovalConflict reports a detached approval that another
-	// command, or a different decision, already resolved.
-	ErrDetachedApprovalConflict = errors.New("detached tool approval was resolved by another command")
+	// ErrDetachedApprovalConflict reports a resolution that does not apply to
+	// a detached approval: another command or a different decision resolved
+	// it, or a recovery retired the command.
+	ErrDetachedApprovalConflict = errors.New("detached tool approval conflicts with its commands")
 	// ErrToolResultRejected identifies withheld output after processing.
 	ErrToolResultRejected = errors.New("tool output rejected")
 	// ErrToolOutputLimit is a safe replacement for oversized output.

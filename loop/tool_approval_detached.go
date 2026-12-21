@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Samuelk0nrad/gai"
@@ -94,6 +95,11 @@ type DetachedApproval struct {
 	// CommandID is the application's idempotency key for the resolution.
 	CommandID string                `json:"command_id,omitempty"`
 	Decision  *ToolApprovalDecision `json:"decision,omitempty"`
+	// RetiredCommandIDs lists the commands whose dispatch a recovery returned
+	// to pending, oldest first. A retired command never resolves the record
+	// again. There is one per recovery, so a pending or denied record has
+	// Attempt of them and an approved one Attempt-1.
+	RetiredCommandIDs []string `json:"retired_command_ids,omitempty"`
 	// Attempt counts physical dispatches, including explicitly recovered replays.
 	Attempt int `json:"attempt,omitempty"`
 	// DispatchID is unique to the latest dispatch, so no two dispatch writes
@@ -119,6 +125,7 @@ func (a DetachedApproval) Clone() DetachedApproval {
 		decision := *a.Decision
 		a.Decision = &decision
 	}
+	a.RetiredCommandIDs = slices.Clone(a.RetiredCommandIDs)
 	if a.Result != nil {
 		result := *a.Result
 		result.Parts = ai.CloneParts(result.Parts)
@@ -183,6 +190,26 @@ func (a DetachedApproval) Validate() error {
 		}
 	default:
 		return invalid("unknown disposition")
+	}
+	retired := make(map[string]bool, len(a.RetiredCommandIDs))
+	for _, id := range a.RetiredCommandIDs {
+		if id == "" || retired[id] {
+			return invalid("retired command IDs must be non-empty and unique")
+		}
+		retired[id] = true
+	}
+	if retired[a.CommandID] {
+		return invalid("the record's command is retired")
+	}
+	// Each recovery retires the command of one dispatch, and recoveries and
+	// dispatches alternate. The exact count also catches storage that drops
+	// the list.
+	recoveries := a.Attempt
+	if a.Decision != nil && a.Decision.Approved {
+		recoveries--
+	}
+	if len(a.RetiredCommandIDs) != recoveries {
+		return invalid("retired command IDs do not match the dispatch attempts")
 	}
 	if a.Result != nil {
 		if a.Result.ToolCallID != call.ID || a.Result.Name != call.Name {
@@ -394,6 +421,12 @@ func createDetachedApproval(ctx context.Context, store *DetachedApprovals, appro
 // CommandID is the application's idempotency key: redelivering the same
 // command and decision returns the saved outcome without running the call
 // again. Decision.RequestID must be the record's request ID.
+//
+// Use a new CommandID for each decision a person makes. A recovery that
+// returns the record to pending retires its command, and only a new command
+// resolves it again. Deriving the ID from the record's Attempt, such as
+// fmt.Sprintf("card-7:approve:%d", approval.Attempt), gives one ID per
+// decision: a double tap repeats it, and a recovery changes it.
 type DetachedApprovalResolution struct {
 	CommandID string
 	Decision  ToolApprovalDecision
@@ -435,7 +468,12 @@ type DetachedApprovalResolution struct {
 //
 // Redelivering a command whose record is dispatched or failed processing
 // returns an error matching ErrRecoveryRequired; any other command or decision
-// returns ErrDetachedApprovalConflict. A dispatched record may belong to a
+// returns ErrDetachedApprovalConflict. So does a command in RetiredCommandIDs,
+// whatever the record's state: a recovery reopened its dispatch, and a delayed
+// copy of it must not take the reopened approval. A different command decided
+// before the recovery but delivered after it still resolves the pending
+// record; to drop such decisions, compare an attempt carried in the command
+// with the loaded record's Attempt. A dispatched record may belong to a
 // resolution that is still running. Recover it only once you have confirmed
 // that the resolution returned or its process stopped. The handler runs on
 // the resolution's goroutine, so a returned resolution has no running handler.
@@ -458,6 +496,9 @@ func (l *Loop) ResolveDetachedApproval(ctx context.Context, approval DetachedApp
 	approval = approval.Clone()
 	if resolution.CommandID == "" || resolution.Decision.RequestID != approval.Request.ID {
 		return approval, fmt.Errorf("%w: a resolution needs a command ID and the request's ID", ErrDetachedApproval)
+	}
+	if slices.Contains(approval.RetiredCommandIDs, resolution.CommandID) {
+		return approval, fmt.Errorf("%w: command %q was retired by a recovery", ErrDetachedApprovalConflict, resolution.CommandID)
 	}
 	if approval.Decision != nil {
 		if approval.CommandID != resolution.CommandID || *approval.Decision != resolution.Decision {
@@ -731,8 +772,9 @@ func acquireToolGuard(ctx context.Context, guard *ToolGuard) (func(), error) {
 //   - UseVerifiedResult completes the record with an already processed result
 //     and the execution state the application verified.
 //   - ReplayInvocation (with SafeReplay) and ConfirmNotExecuted return the
-//     record to pending, keeping its attempt count; resolve it again to run
-//     it. ConfirmNotExecuted is rejected when the record shows the handler ran.
+//     record to pending, keeping its attempt count, and add its command to
+//     RetiredCommandIDs. Resolve it again with a new CommandID to run it.
+//     ConfirmNotExecuted is rejected when the record shows the handler ran.
 //
 // The change is saved with DetachedApprovals.Commit and the new record returned.
 func (l *Loop) RecoverDetachedApproval(ctx context.Context, approval DetachedApproval, resolution ToolRecoveryResolution) (DetachedApproval, error) {
@@ -779,6 +821,7 @@ func (l *Loop) RecoverDetachedApproval(ctx context.Context, approval DetachedApp
 			return approval, fmt.Errorf("%w: the handler ran", ErrDetachedApproval)
 		}
 		next.Disposition = InvocationPlanned
+		next.RetiredCommandIDs = append(next.RetiredCommandIDs, approval.CommandID)
 		next.CommandID = ""
 		next.Decision = nil
 		next.DispatchID = ""

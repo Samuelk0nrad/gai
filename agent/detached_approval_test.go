@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -533,7 +534,7 @@ func TestRecoverDetachedApprovalNeedsNoModel(t *testing.T) {
 	def.DetachedApprovals = records.config()
 	worker := agent.New(def)
 	recovered, err := worker.RecoverDetachedApproval(t.Context(), dispatched, loop.ToolRecoveryResolution{InvocationID: "r1", Action: loop.ConfirmNotExecuted})
-	if err != nil || !recovered.Pending() || recovered.Revision != 3 || !records.only(t).Pending() {
+	if err != nil || !recovered.Pending() || recovered.Revision != 3 || !records.only(t).Pending() || !slices.Equal(records.only(t).RetiredCommandIDs, []string{"tap-1"}) {
 		t.Fatalf("err=%v %+v", err, recovered)
 	}
 	if _, err := worker.ResolveDetachedApproval(t.Context(), recovered, approveRecord(recovered, "tap-2")); !errors.Is(err, loop.ErrModelNotConfigured) {

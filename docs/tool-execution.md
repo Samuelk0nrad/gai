@@ -374,11 +374,15 @@ When the person decides, resolve the saved record, without a model request:
 
 ```go
 record, err := worker.ResolveDetachedApproval(ctx, saved, agent.DetachedApprovalInput{
-    CommandID: "card-7:approve",
+    CommandID: fmt.Sprintf("card-7:approve:%d", saved.Attempt),
     Decision:  loop.ToolApprovalDecision{RequestID: saved.Request.ID, Approved: true},
     Execution: sessionOverrides, // the same overrides as the run, if any
 })
 ```
+
+`CommandID` is the idempotency key of one decision. Use a new one for each
+decision a person makes. Including the record's `Attempt`, as above, gives a
+double tap the same ID and a decision after a recovery a new one.
 
 Observations and result processing, for a denial too, use the record's `RunID`
 unless `ctx` already carries an observation run ID. An approval:
@@ -420,8 +424,9 @@ see `Pending()`), `dispatched`, and `completed` (executed, or denied when
 | --- | --- |
 | Same `CommandID` and decision again | Returns the saved record; the call does not run again. |
 | Another command or decision for a resolved record | `loop.ErrDetachedApprovalConflict`. |
+| A command whose dispatch a recovery reopened | `loop.ErrDetachedApprovalConflict`, whatever the decision and the record's state; the record and the call are left alone. |
 | A stale copy of the record | The dispatch loses the compare-and-swap and returns the `Commit` error. Reload and resolve again. |
-| `ctx` ends before the handler starts | The dispatch, if saved, is reverted to pending; `ctx`'s error is returned. |
+| `ctx` ends before the handler starts | The dispatch, if saved, is reverted to pending without the command; `ctx`'s error is returned. The same command can retry. |
 | The handler stops because `ctx` ended | The record stays `dispatched` (outcome unknown) and redelivery returns an error matching `loop.ErrRecoveryRequired`. |
 | Result processing fails or a handler panics | The record completes with `ProcessingFailed`; redelivery matches `loop.ErrRecoveryRequired`. |
 | The handler hits its own timeout | An ordinary tool error result; the record completes. |
@@ -431,8 +436,16 @@ Resolve an unknown outcome with `RecoverDetachedApproval` (also on `loop.Loop`)
 and a `loop.ToolRecoveryResolution` whose `InvocationID` is the request ID:
 `UseVerifiedResult` completes the record with a result you verified;
 `ReplayInvocation` (with `SafeReplay`) and `ConfirmNotExecuted` return it to
-pending, keeping its attempt count, so the next resolution runs it again. The
-rules match checkpoint recovery.
+pending, keeping its attempt count, so the next resolution with a new
+`CommandID` runs it again. The rules match checkpoint recovery.
+
+A recovery that returns the record to pending adds its command to
+`RetiredCommandIDs`. A retired command never resolves the record again, so a
+delayed copy of the decision that started the reopened dispatch cannot take the
+approval. Resolve it with a new `CommandID`. A different command, decided before
+the recovery but delivered after it, still resolves the pending record. To drop
+such decisions, carry the `Attempt` the person saw in the command, and ignore it
+when the loaded record's `Attempt` differs.
 
 A `dispatched` record is not always abandoned: another resolution may still be
 running it, and recovering it then can run the call twice. Recover only once you
@@ -458,11 +471,12 @@ Storage contract:
 
 - `Create` must durably save the record before returning nil, and be idempotent
   by `Request.ID`: when a record with that ID exists, keep it and return nil.
-- `Commit` saves `next` by compare-and-swap from the expected revision. On an
-  ambiguous acknowledgement, reload and compare before returning nil. Each
-  dispatch has its own `DispatchID`, so equal content means the same write. A
-  lost compare-and-swap must return an error. Dispatch and outcome writes
-  ignore cancellation, so enforce your own storage timeout.
+- `Commit` saves all of `next`, including `RetiredCommandIDs`, by
+  compare-and-swap from the expected revision. On an ambiguous acknowledgement,
+  reload and compare before returning nil. Each dispatch has its own
+  `DispatchID`, so equal content means the same write. A lost compare-and-swap
+  must return an error. Dispatch and outcome writes ignore cancellation, so
+  enforce your own storage timeout.
 - Never reuse a revision for a request ID. Do not delete a record and let
   `Create` save it again at revision 1, because a write that expects an old
   revision could then succeed.
