@@ -19,6 +19,9 @@ type scheduledTool struct {
 	tool      Tool
 	options   ToolOptions
 	result    *ToolResult
+	// detached is the saved request of a call already handed off as a
+	// detached approval. Such a call is never dispatched in the loop.
+	detached *ToolApprovalRequest
 }
 
 type toolCompletion struct {
@@ -94,6 +97,11 @@ func terminalBatchError(iteration Iteration, calls []pendingToolCall) error {
 			return fmt.Errorf("%w: tool %q has no execution result", ErrTerminalToolBatch, pending.call.Name)
 		}
 		part := iteration.Parts[pending.partIndex]
+		// A detached approval completes its batch: the application shows the
+		// approval request and the loop ends without another generation.
+		if part.ToolExecution != nil && detachedHandoff(*part.ToolExecution) && part.ToolExecution.Output != ToolOutputRejected && part.ToolResp != nil && part.ToolResp.Err == nil {
+			continue
+		}
 		if part.ToolExecution == nil || part.ToolExecution.State != ToolSucceeded ||
 			part.ToolExecution.Output == ToolOutputRejected || part.ToolResp == nil || part.ToolResp.Err != nil {
 			state := ToolNotStarted
@@ -174,12 +182,18 @@ func (l *Loop) executeToolCalls(ctx context.Context, iteration *Iteration, calls
 		if err := l.durable.prepareTasks(tasks); err != nil {
 			return err
 		}
+		if err := l.durable.restoreDetached(tasks, l.DetachedApprovals != nil); err != nil {
+			return err
+		}
 	}
 	preflightErr := l.preflightToolPolicies(ctx, tasks, events, iterationCount, attemptID, retryCount)
 	if preflightErr == nil {
-		if l.durable != nil && l.durable.control.DeferredApprovals {
+		switch {
+		case l.durable != nil && l.durable.control.DeferredApprovals:
 			preflightErr = l.durable.deferredApprovals(ctx, l, tasks, events, iterationCount, attemptID, retryCount)
-		} else {
+		case l.DetachedApprovals != nil:
+			preflightErr = l.detachedToolApprovals(ctx, tasks, events, iterationCount, attemptID, retryCount)
+		default:
 			preflightErr = l.preflightToolApprovals(ctx, tasks, events, iterationCount, attemptID, retryCount)
 		}
 	}
@@ -386,7 +400,7 @@ func (l *Loop) executeToolCalls(ctx context.Context, iteration *Iteration, calls
 						return
 					}
 					if task.result != nil {
-						done.result, done.err = l.processUninvoked(invocationCtx, task)
+						done.result, done.err = processUninvoked(invocationCtx, task, l.resultProcessor())
 						done.execution.Output = outputState(*task.result, done.result)
 						return
 					}
@@ -459,8 +473,8 @@ func (l *Loop) executeToolCalls(ctx context.Context, iteration *Iteration, calls
 	return nil
 }
 
-// processUninvoked filters synthetic errors without invoking a handler.
-func (l *Loop) processUninvoked(ctx context.Context, task scheduledTool) (response *ToolResult, processErr error) {
+// processUninvoked filters synthetic results without invoking a handler.
+func processUninvoked(ctx context.Context, task scheduledTool, processor ToolResultProcessor) (response *ToolResult, processErr error) {
 	defer func() {
 		if recover() != nil {
 			response = nil
@@ -470,7 +484,7 @@ func (l *Loop) processUninvoked(ctx context.Context, task scheduledTool) (respon
 	result := *task.result
 	// The same processor as for invoked tools, so media a processor adds
 	// is adapted for the model too.
-	if processor := l.resultProcessor(); processor != nil {
+	if processor != nil {
 		processed, err := processor.Process(ctx, ToolPolicyInput{Call: task.pending.call.Clone(), Traits: task.options.Traits}, result)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrToolResultProcess, err)
@@ -490,7 +504,9 @@ func (l *Loop) preflightToolPolicies(ctx context.Context, tasks []scheduledTool,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if task.result != nil || task.restored {
+		// A detached handoff keeps its saved decision: re-evaluating policy
+		// could run a call whose approval request is still open.
+		if task.result != nil || task.restored || task.detached != nil {
 			continue
 		}
 		decision := ToolDecision{Action: ToolAllow}

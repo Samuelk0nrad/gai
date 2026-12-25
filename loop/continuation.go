@@ -13,8 +13,18 @@ import (
 	"github.com/Samuelk0nrad/gai/modelinput"
 )
 
-// ContinuationVersion identifies the loop's semantic snapshot schema.
+// ContinuationVersion identifies the loop's semantic snapshot schema. A
+// continuation that holds a detached approval handoff is saved as version 2,
+// which library versions without detached approvals reject instead of
+// dropping the handoff and running the call themselves. Validation accepts
+// both versions.
 const ContinuationVersion = 1
+
+// continuationVersionDetached is the version of a continuation that has held
+// a detached approval handoff. The version never goes back down, so a
+// handoff that steering replaced may leave a version 2 continuation without
+// one.
+const continuationVersionDetached = 2
 
 // ContinuationPhase identifies the next operation after restoring loop state.
 type ContinuationPhase string
@@ -79,6 +89,11 @@ type InvocationRecord struct {
 	CanceledBySteering bool                  `json:"canceled_by_steering,omitempty"`
 	Approval           *ToolApprovalRequest  `json:"approval,omitempty"`
 	ApprovalDecision   *ToolApprovalDecision `json:"approval_decision,omitempty"`
+	// DetachedApproval marks a call handed off as a detached approval. Once
+	// saved, the call never runs within the loop: its outcome is the
+	// synthetic awaiting-approval result, and recovery submits the same
+	// request again. Steering does not cancel it.
+	DetachedApproval *ToolApprovalRequest `json:"detached_approval,omitempty"`
 }
 
 // Generation is semantic accepted state, not a serialized runtime Iteration.
@@ -194,6 +209,10 @@ func cloneInvocationRecord(inv InvocationRecord) InvocationRecord {
 		decision := *inv.ApprovalDecision
 		inv.ApprovalDecision = &decision
 	}
+	if inv.DetachedApproval != nil {
+		request := inv.DetachedApproval.Clone()
+		inv.DetachedApproval = &request
+	}
 	return inv
 }
 
@@ -239,7 +258,7 @@ func (c Continuation) Validate() error {
 // validated earlier and never change, so only their identities are checked
 // again. checkPrompt is false once the frozen prompt has been validated.
 func (c Continuation) validate(trusted int, checkPrompt bool) error {
-	if c.Version != ContinuationVersion || c.NextIteration < 1 || c.NextAttempt < 1 || c.RetryCount < 0 || c.Elapsed < 0 {
+	if (c.Version != ContinuationVersion && c.Version != continuationVersionDetached) || c.NextIteration < 1 || c.NextAttempt < 1 || c.RetryCount < 0 || c.Elapsed < 0 {
 		return ErrContinuation
 	}
 	switch c.Phase {
@@ -267,20 +286,37 @@ func (c Continuation) validate(trusted int, checkPrompt bool) error {
 		return ErrContinuation
 	}
 	ids := map[string]bool{}
+	detached := c.Version == continuationVersionDetached
 	for i, g := range c.Generations {
-		if err := g.validate(ids, i >= trusted); err != nil {
+		if err := g.validate(ids, i >= trusted, detached); err != nil {
 			return err
 		}
 	}
 	if c.Pending != nil {
-		return c.Pending.validate(ids, true)
+		return c.Pending.validate(ids, true, detached)
 	}
 	return nil
 }
 
+// raiseVersion marks a continuation whose pending calls hold a detached
+// approval handoff. Handoffs are added only to Pending and saved before the
+// generation is archived, so earlier generations were covered then.
+func (c *Continuation) raiseVersion() {
+	if c.Version != ContinuationVersion || c.Pending == nil {
+		return
+	}
+	for _, inv := range c.Pending.Invocations {
+		if inv.DetachedApproval != nil {
+			c.Version = continuationVersionDetached
+			return
+		}
+	}
+}
+
 // validate checks one generation and records its identities in ids. Without
-// deep, only identity uniqueness is checked.
-func (g Generation) validate(ids map[string]bool, deep bool) error {
+// deep, only identity uniqueness is checked. detached permits detached
+// approval handoffs.
+func (g Generation) validate(ids map[string]bool, deep, detached bool) error {
 	if g.ID == "" || ids[g.ID] || g.Iteration < 0 || g.Attempt < 0 || g.InputMessages < 0 || g.InputMessages > len(g.Messages) {
 		return ErrContinuation
 	}
@@ -339,6 +375,12 @@ func (g Generation) validate(ids map[string]bool, deep bool) error {
 			return ErrContinuation
 		}
 		if inv.ApprovalDecision != nil && (inv.Approval == nil || inv.ApprovalDecision.RequestID != inv.Approval.ID) {
+			return ErrContinuation
+		}
+		if marker := inv.DetachedApproval; marker != nil && (!detached || inv.Approval != nil || marker.ID == "" || marker.Decision.Action != ToolRequireApproval || !sameJSON(marker.Input.Call, inv.Call) || marker.Preview.validate() != nil) {
+			return ErrContinuation
+		}
+		if inv.Approval != nil && inv.Approval.Preview.validate() != nil {
 			return ErrContinuation
 		}
 	}
@@ -451,6 +493,8 @@ type ToolRecoveryResolution struct {
 }
 
 // ResolveRecovery applies explicit resolutions to uncertain invocations only.
+// For an invocation handed off as a detached approval, UseVerifiedResult
+// requires ToolNotStarted and keeps the handoff's approval fields.
 func (c *Continuation) ResolveRecovery(resolutions []ToolRecoveryResolution) error {
 	seen := map[string]bool{}
 	for _, resolution := range resolutions {
@@ -482,11 +526,23 @@ func (c *Continuation) ResolveRecovery(resolutions []ToolRecoveryResolution) err
 			if err := (ai.Message{Role: ai.RoleTool, Parts: []ai.ContentPart{{Kind: ai.ContentToolResult, ToolResult: resolution.Result}}}).Validate(); err != nil {
 				return fmt.Errorf("%w: %w", ErrContinuation, err)
 			}
+			execution := resolution.Execution
+			if marker := inv.DetachedApproval; marker != nil {
+				// A handed-off call never runs within the run, and its
+				// result stays the synthetic handoff, whatever recovery
+				// supplies for the execution's provenance.
+				if execution.State != ToolNotStarted {
+					return ErrContinuation
+				}
+				execution.Decision = marker.Decision
+				execution.ApprovalID = marker.ID
+				execution.Approval = ToolDecision{Action: ToolRequireApproval, Code: approvalDetachedCode}
+			}
 			// The checkpoint owns its copy; the caller may reuse its value.
 			result := *resolution.Result
 			result.Parts = ai.CloneParts(result.Parts)
 			inv.Result = &result
-			inv.Execution = resolution.Execution
+			inv.Execution = execution
 			inv.ProcessingFailed = false
 			inv.Disposition = InvocationCompleted
 		case ReplayInvocation, ConfirmNotExecuted:
@@ -567,8 +623,9 @@ func (c *Continuation) CancelUnstarted() error {
 // CancelPlanned resolves every planned call of the pending plan as canceled by
 // steering and returns the changed records. Unlike CancelUnstarted it leaves
 // dispatched calls alone, because in a running loop they are in progress rather
-// than uncertain. It changes the pending invocation records in place, so the
-// caller must own them.
+// than uncertain. A call handed off as a detached approval is not canceled
+// either: its approval request already exists, so its outcome is fixed. It
+// changes the pending invocation records in place, so the caller must own them.
 func (c *Continuation) CancelPlanned() []InvocationRecord {
 	if c.Pending == nil {
 		return nil
@@ -576,7 +633,7 @@ func (c *Continuation) CancelPlanned() []InvocationRecord {
 	var canceled []InvocationRecord
 	for i := range c.Pending.Invocations {
 		inv := &c.Pending.Invocations[i]
-		if inv.Disposition != InvocationPlanned {
+		if inv.Disposition != InvocationPlanned || inv.DetachedApproval != nil {
 			continue
 		}
 		inv.Disposition = InvocationCompleted
@@ -664,6 +721,7 @@ func (d *durableLoop) commitWithContexts(storageCtx, eventCtx context.Context) e
 		return d.failed
 	}
 	d.state.Elapsed = d.baseElapsed + time.Since(d.started)
+	d.state.raiseVersion()
 	if err := d.state.validate(d.validated, !d.promptValidated); err != nil {
 		return err
 	}

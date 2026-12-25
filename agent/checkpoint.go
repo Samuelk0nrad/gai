@@ -65,6 +65,10 @@ type Durability struct {
 	Commit             func(context.Context, uint64, Checkpoint) error
 	// DeferredApprovals explicitly selects persisted approvals instead of the
 	// in-process resolver. A missing resolver otherwise retains refusal behavior.
+	// It pauses the run until Resume supplies decisions. For approvals that
+	// finish the turn instead, use Definition.DetachedApprovals; the two
+	// cannot be combined. Resume accepts DetachedApprovals on a stage that
+	// already completed or was skipped, because that stage does not run again.
 	DeferredApprovals bool
 }
 
@@ -580,6 +584,27 @@ func validateDurability(a *Agent, input RunInput) error {
 	return nil
 }
 
+// validateApprovalModes rejects DetachedApprovals on a stage that can still run
+// in a workflow with deferred approvals. It runs after validateDurability.
+// finished reports whether the stage at an index (0 is the primary) completed
+// or was skipped: such a stage is replayed and never runs again. A nil finished
+// means every stage can run.
+func validateApprovalModes(a *Agent, d Durability, finished func(int) bool) error {
+	if !d.DeferredApprovals {
+		return nil
+	}
+	stages := []*Agent{a}
+	for _, mw := range a.def.Middleware {
+		stages = append(stages, mw.(*AgentMiddleware).agent)
+	}
+	for i, stage := range stages {
+		if stage.def.DetachedApprovals != nil && (finished == nil || !finished(i)) {
+			return fmt.Errorf("%w: DeferredApprovals cannot be combined with DetachedApprovals", ErrDurability)
+		}
+	}
+	return nil
+}
+
 // validateDurableOverrides keeps live dependencies in the compatible Definition.
 func validateDurableOverrides(o *ExecutionOverrides) error {
 	if o != nil && (o.Model != nil || o.Tools != nil || o.ToolPolicy.Set || o.ToolApprovalResolver.Set || o.TokenCounter.Set || o.ToolResultProcessor.Set || o.RetryPolicy.Set || (o.HistoryCompaction.Value != nil && o.HistoryCompaction.Value.Summarizer != nil)) {
@@ -639,6 +664,9 @@ func (a *Agent) Resume(ctx context.Context, checkpoint Checkpoint, input ResumeI
 		if s.ID != m.config.ID || s.Name != m.name() || s.Output != m.config.Output {
 			return nil, ErrDefinitionRevision
 		}
+	}
+	if err := validateApprovalModes(a, durability, func(i int) bool { return checkpoint.Stages[i].Complete }); err != nil {
+		return nil, err
 	}
 	var previous *ContinuationCommand
 	for i := range checkpoint.Commands {
@@ -727,6 +755,9 @@ func (a *Agent) Resume(ctx context.Context, checkpoint Checkpoint, input ResumeI
 		if err := primary.Continuation.LimitError(l); err != nil {
 			return nil, err
 		}
+		if err := requireDetachedApprovals(primary, l); err != nil {
+			return nil, err
+		}
 	}
 	for i, item := range a.def.Middleware {
 		stage := checkpoint.Stages[i+1]
@@ -736,6 +767,9 @@ func (a *Agent) Resume(ctx context.Context, checkpoint Checkpoint, input ResumeI
 				return nil, err
 			}
 			if err := stage.Continuation.LimitError(child); err != nil {
+				return nil, err
+			}
+			if err := requireDetachedApprovals(stage, child); err != nil {
 				return nil, err
 			}
 		}

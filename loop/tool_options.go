@@ -34,7 +34,9 @@ type ToolOptions struct {
 	Traits ToolTraits
 	Serial bool
 	// Terminal marks calls that can complete the loop after a whole successful
-	// generation consists only of terminal tools. It is trusted registration
+	// generation consists only of terminal tools. A call handed off as a
+	// detached approval counts as successful: the application shows the
+	// approval request instead of a reply. It is trusted registration
 	// metadata and is never exposed to or controlled by the model.
 	Terminal bool
 	// AllowNonTerminalCalls lets this terminal tool share a generation with

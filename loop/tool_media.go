@@ -17,7 +17,12 @@ var ErrToolMediaUnsupported = fmt.Errorf("%w: media the model cannot read", ErrT
 // resultProcessor returns the configured processor followed by media
 // adaptation for the run's model.
 func (l *Loop) resultProcessor() ToolResultProcessor {
-	adapter := l.mediaAdapter
+	return l.resultProcessorFor(l.mediaAdapter)
+}
+
+// resultProcessorFor returns the configured processor followed by media
+// adaptation with adapter, which may be nil.
+func (l *Loop) resultProcessorFor(adapter *ai.MediaAdapter) ToolResultProcessor {
 	if adapter == nil {
 		return l.ToolResultProcessor
 	}

@@ -10,6 +10,7 @@
 // identified results to subsequent requests, and stops when the model returns a final
 // response. Tools registered with ToolOptions.Terminal may instead complete the
 // loop after a whole terminal-only batch succeeds, without another model request.
+// A call handed off as a detached approval counts as a success for this.
 // By default, mixed terminal and ordinary batches are rejected before execution;
 // terminal registrations can allow such batches to execute and continue. Terminal
 // calls retain normal policy, approval, scheduling, processing, canonical result,

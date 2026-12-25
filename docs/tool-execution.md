@@ -145,6 +145,9 @@ calls still terminates, including when those registrations allow ordinary siblin
 
 A terminal candidate also cannot succeed when any call is malformed, unknown,
 excluded, denied, unapproved, failed, canceled, or rejected by result processing.
+A call handed off as a [detached approval](#hand-off-approval-without-waiting-detached)
+counts as a success: the batch completes and the application shows the
+approval request instead of a reply.
 Eligible siblings may already have run; GAI joins started pipelines before
 returning and does not roll back, replay, or automatically retry calls.
 Terminal-batch failure does not trigger another model generation.
@@ -196,6 +199,8 @@ The examples assume application-owned `model`, `promptFactory`, `updateRecord`,
 | `ToolOptions.Guard` | The exact shared `*ToolGuard` serializes invoked pipelines across runs. Synthetic refusals bypass it. Zero value is ready; never copy a used guard. It is an in-process gate. |
 | `ToolPolicy` | Nil permits registered calls. A decision is allow, deny, or require approval. |
 | `ToolApprovalResolver` | Nil refuses approval-required calls with `ErrToolApprovalRequired`; it never implies consent. |
+| `ToolApprovalPreparer` | Nil creates approval requests without validation or a preview. A rejected input becomes the call's tool error. |
+| `DetachedApprovals` | Nil keeps the resolver or deferred behavior. Set, approval-required calls are handed off without waiting and resolved later with `ResolveDetachedApproval`. |
 | `ToolResultProcessor` | Nil publishes the normalized handler result. |
 
 Scheduling does not put guard waiters or serially blocked calls in worker slots.
@@ -273,10 +278,239 @@ Applications must consume the event stream while resolving approvals, or use
 `Workflow.Run`, which drains it automatically. Blocking the event consumer on an
 approval event while waiting for later events from the same run can deadlock.
 
-A missing resolver is not a paused workflow. The current implementation waits
-only within a live run; it supplies no persistence, recovery, durable invocation
-identity, or exactly-once guarantee. Durable pause/resume is separate work tracked
-in [#157](https://github.com/Samuelk0nrad/gai/issues/157).
+A missing resolver is not a paused workflow. The resolver waits only within a
+live run; it supplies no persistence, recovery, durable invocation identity, or
+exactly-once guarantee. For approvals that outlive the run, choose between
+`Durability.DeferredApprovals`, which pauses the run until `Resume` supplies the
+decision and then continues the model's turn (see
+[Checkpointed workflows](checkpointed-workflows.md)), and detached approvals,
+below, which finish the turn and run the approved call later without the model.
+
+## Validate and preview approval requests
+
+A `ToolApprovalPreparer` runs after `ToolPolicy` requires approval and before
+any request is created, in every approval mode: live resolver, deferred, and
+detached. It checks the arguments and describes the request for the person who
+decides it:
+
+```go
+preparer := loop.ToolApprovalPreparerFunc(func(
+    ctx context.Context, request loop.ToolApprovalRequest,
+) (loop.ToolApprovalPreview, error) {
+    var args struct{ To, Subject string }
+    if err := loop.DecodeToolArgs(request.Input.Call, &args); err != nil {
+        return loop.ToolApprovalPreview{}, err
+    }
+    if args.To == "" {
+        return loop.ToolApprovalPreview{}, errors.New("to is required")
+    }
+    details, _ := json.Marshal(args)
+    return loop.ToolApprovalPreview{Summary: "Send an email to " + args.To, Details: details}, nil
+})
+```
+
+- **Rejected input.** A returned error becomes the call's tool error, so the
+  model can correct the call. It matches `loop.ErrToolInputInvalid`, reads
+  `invalid tool input: <your message>`, and keeps its error flag through result
+  processors. No request is created, resolved, persisted or emitted, the call
+  does not run, and `ToolExecution.Approval.Code` is `approval_invalid_input`.
+  Write messages that are safe for the model, as for handler errors.
+- **Preview.** The returned `ToolApprovalPreview` is attached to
+  `ToolApprovalRequest.Preview`, which reaches the resolver, approval events,
+  deferred checkpoints and detached records. `Details` must be valid JSON. An
+  empty preview leaves `Preview` nil.
+- **Failures.** A panic, an invalid preview, or cancellation of the run
+  terminates the batch before any handler starts.
+- **Purity.** The preparer receives the request with its ID and policy decision.
+  It must be concurrency-safe and pure: a deferred approval that pauses, or a
+  durable run that recovers, can prepare the same call again.
+
+## Hand off approval without waiting (detached)
+
+Chat apps often show an approval card and let the turn finish: the tool does not
+run, the model says something like "Tap Approve to send", and tapping Approve
+later runs the saved call directly. Set `DetachedApprovals` with application
+storage:
+
+```go
+worker := agent.New(agent.Definition{
+    Model:                model,
+    Prompt:               promptFactory,
+    Tools:                []loop.Tool{sendEmail},
+    ToolPolicy:           policy, // requires approval for sendEmail
+    ToolApprovalPreparer: preparer,
+    DetachedApprovals: &loop.DetachedApprovals{
+        Create: approvals.CreateIfAbsent, // idempotent by Request.ID
+        Commit: approvals.CompareAndSwap, // expected revision -> next
+    },
+})
+```
+
+`approvals` is illustrative application storage; `loop.Loop` has the same
+`ToolApprovalPreparer` and `DetachedApprovals` fields.
+
+During the run, each approval-required call:
+
+1. Runs the preparer, if any.
+2. Is saved as a pending `loop.DetachedApproval` with `Create` (revision 1).
+3. Emits `EventToolApprovalRequested` with the request and its preview.
+4. Returns a synthetic, successful tool result to the model. The default
+   (`loop.AwaitingApprovalText`) is JSON:
+   `{"status":"awaiting_user_approval","approval_id":"…","tool":"send_email","summary":"…","message":"…"}`.
+   `ResultText` replaces it.
+
+The handler and `ToolApprovalResolver` are not called, the run does not pause,
+and the model finishes its turn normally. `ToolExecution` keeps the policy
+decision, the `ApprovalID`, `Approval.Code=approval_detached` and
+`ToolNotStarted`. No `EventToolApprovalResolved` follows in that run. A terminal
+batch that contains detached approvals completes, so the loop ends without
+another model request and without a reply from the model. Result processors
+filter the synthetic text like any other result and may rewrite it.
+
+In a durable run, a pause stops new handoffs: `Create` and the event wait for
+`Resume` (see [Checkpointed workflows](checkpointed-workflows.md)).
+
+When the person decides, resolve the saved record, without a model request:
+
+```go
+record, err := worker.ResolveDetachedApproval(ctx, saved, agent.DetachedApprovalInput{
+    CommandID: fmt.Sprintf("card-7:approve:%d", saved.Attempt),
+    Decision:  loop.ToolApprovalDecision{RequestID: saved.Request.ID, Approved: true},
+    Execution: sessionOverrides, // the same overrides as the run, if any
+})
+```
+
+`CommandID` is the idempotency key of one decision. Use a new one for each
+decision a person makes, and build it once, from the pending record the person
+decided on. Including that record's `Attempt`, as above, gives a double tap the
+same ID and a decision after a recovery a new one. Keep the ID with the
+decision and reuse it on redelivery. Do not derive it again from a reloaded
+record: a dispatch increments `Attempt`, so the ID would change, and the
+redelivery would get `loop.ErrDetachedApprovalConflict` instead of the saved
+outcome.
+
+`Execution` is resolved and validated as for a run, so the definition and the
+overrides must still form a valid run configuration, with a model and a
+`ToolChoice` that names registered tools. Only the tools, policy,
+`ToolExecution`, result processor and the model's media support affect the
+resolution.
+
+Observations and result processing, for a denial too, use the record's `RunID`
+unless `ctx` already carries an observation run ID. An approval:
+
+1. Looks up the tool's current registration. A tool that is no longer
+   registered returns `loop.ErrToolNotFound`.
+2. Waits for the registration's `ToolGuard`.
+3. Evaluates `ToolPolicy` again with the registration's current traits, after
+   the guard admits the call, so a permission revoked during the wait still
+   applies. A denial returns a `*loop.ToolDeniedError` (matching
+   `loop.ErrToolDenied`, with the policy's `Code` and `Reason`). Neither a
+   denial nor a missing tool changes the record, so the same approval can run
+   once the permission or account is fixed. A decision that still requires
+   approval is satisfied by this approval.
+4. Commits the dispatch with `Commit`, with a new `DispatchID` and
+   `DispatchedAt`. A lost compare-and-swap returns the `Commit` error before
+   the handler runs, so concurrent taps, devices or workers run a call at most
+   once.
+5. Runs exactly the saved `ai.ToolCall` with the registration's timeout or
+   `DefaultTimeout`, `ToolResultProcessor`, media policy, and the same tool span,
+   metrics and `loop_tool_finished` observation as an in-run call.
+   The handler receives `loop.InvocationFromContext`: the originating durable
+   invocation, or for an ordinary run, `InvocationID` set to the request ID and
+   `RunID` to the run. Use `RunID + ":" + InvocationID` as an external
+   idempotency key.
+6. Commits the outcome. The returned record holds the processed canonical
+   result in `Result`.
+
+A denial (`Approved: false`) completes the record with the refusal the model
+would have seen. `Serial` and `MaxConcurrent` apply within one run and have no
+effect here. Authorizing the person who decides is the application's job; the
+`ctx` you pass reaches `ToolPolicy` and the handler.
+
+The record's `Disposition` uses the invocation vocabulary: `planned` (pending,
+see `Pending()`), `dispatched`, and `completed` (executed, or denied when
+`Decision.Approved` is false).
+
+| Situation | Behavior |
+| --- | --- |
+| Same `CommandID` and decision again | Returns the saved record; the call does not run again. |
+| Another command or decision for a resolved record | `loop.ErrDetachedApprovalConflict`. |
+| A command whose dispatch a recovery reopened | `loop.ErrDetachedApprovalConflict`, whatever the decision and the record's state; the record and the call are left alone. |
+| A stale copy of the record | The dispatch loses the compare-and-swap and returns the `Commit` error. Reload and resolve again. |
+| `ctx` ends before the handler starts | The dispatch, if saved, is reverted to pending without the command; `ctx`'s error is returned. The same command can retry. |
+| The handler stops because `ctx` ended | The record stays `dispatched` (outcome unknown) and redelivery returns an error matching `loop.ErrRecoveryRequired`. |
+| Result processing fails or a handler panics | The record completes with `ProcessingFailed`; redelivery matches `loop.ErrRecoveryRequired`. |
+| The handler hits its own timeout | An ordinary tool error result; the record completes. |
+| Saving the outcome or the revert fails | A `*loop.DetachedOutcomeError` (matching `loop.ErrCheckpointCommit`) carries the unsaved `Outcome`. The returned record is the saved dispatch. |
+
+Resolve an unknown outcome with `RecoverDetachedApproval` (also on `loop.Loop`)
+and a `loop.ToolRecoveryResolution` whose `InvocationID` is the request ID:
+`UseVerifiedResult` completes the record with a result you verified;
+`ReplayInvocation` (with `SafeReplay`) and `ConfirmNotExecuted` return it to
+pending, keeping its attempt count, so the next resolution with a new
+`CommandID` runs it again. The rules match checkpoint recovery.
+
+A recovery that returns the record to pending adds its command to
+`RetiredCommandIDs`. A retired command never resolves the record again, so a
+delayed copy of the decision that started the reopened dispatch cannot take the
+approval. Resolve it with a new `CommandID`. A different command, decided before
+the recovery but delivered after it, still resolves the pending record. To drop
+such decisions, carry the `Attempt` the person saw in the command, and ignore it
+when the loaded record's `Attempt` differs.
+
+A `dispatched` record is not always abandoned: another resolution may still be
+running it, and recovering it then can run the call twice. Recover only once you
+have confirmed that the resolution that dispatched it returned or its process
+stopped. The handler runs on the resolution's goroutine, so a returned
+resolution has no running handler. The age of `DispatchedAt` is no such
+confirmation, because a handler can ignore its timeout. If you cannot confirm
+it, fence the original resolver first, for example with a worker lease of your
+own. `Agent.RecoverDetachedApproval` needs only `Definition.DetachedApprovals`:
+it neither calls the model nor runs the tool.
+
+After a `DetachedOutcomeError`, save its `Outcome` as is:
+`Commit(ctx, Outcome.Revision-1, Outcome)`. The compare-and-swap expects the
+revision of the dispatch that produced the outcome, so it fails once the record
+has changed, for example after a recovery and a new dispatch. Do not apply
+`Outcome` to a reloaded record with `RecoverDetachedApproval`: that could pair
+this dispatch's result with a later dispatch. If the commit fails, reload the
+record. If it is still at `Outcome.Revision-1`, retry. Otherwise stop: either
+the first write landed, or the record moved on and the outcome no longer
+applies.
+
+Storage contract:
+
+- `Create` must durably save the record before returning nil, and be idempotent
+  by `Request.ID`: when a record with that ID exists, keep it and return nil.
+- `Commit` saves all of `next`, including `RetiredCommandIDs`, by
+  compare-and-swap from the expected revision. On an ambiguous acknowledgement,
+  reload and compare before returning nil. Each dispatch has its own
+  `DispatchID`, so equal content means the same write. A lost compare-and-swap
+  must return an error. Dispatch and outcome writes ignore cancellation, so
+  enforce your own storage timeout.
+- Never reuse a revision for a request ID. Do not delete a record and let
+  `Create` save it again at revision 1, because a write that expects an old
+  revision could then succeed.
+- `Create` or `ResultText` failures terminate the run before the request event.
+- Storage is the source of truth. If the run ends after `Create` returned nil
+  but before `EventToolApprovalRequested` was delivered, the record stays
+  pending without an event. A durable run creates and announces it again on
+  resume. For other runs, reconcile pending records from storage, for example
+  by `RunID`.
+
+Notes for applications:
+
+- The model never sees the real result in that turn, and a second tool result for
+  the same call ID would be invalid. Feed the outcome into the next turn as
+  context or a user-visible message instead, for example from `Result`.
+- A record can outlive a failed or canceled run; `RunID` and `Invocation`
+  identify where it came from. For a record from a middleware stage
+  (`Invocation.StageID`, durable runs only), resolve it with that stage's agent,
+  or tag records in that agent's `Create`.
+- `DetachedApprovals` takes precedence over `ToolApprovalResolver` and cannot be
+  combined with `Durability.DeferredApprovals`. Durable runs save each request
+  with its invocation before `Create`; see
+  [Checkpointed workflows](checkpointed-workflows.md).
 
 ## Process results before publication
 
